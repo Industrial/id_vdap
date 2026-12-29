@@ -24,6 +24,8 @@ in {
     pkgs.git
     pkgs.gitleaks
     pkgs.gh
+    # lldb-dap: the integration tests debug a fixture through it.
+    pkgs.lldb
     pkgs.cargo-llvm-cov
     id_vcov
   ];
