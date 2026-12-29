@@ -1,0 +1,278 @@
+-- In-memory capabilities for the tests: a scripted debug adapter that answers
+-- like lldb-dap does for a small program, a launcher that hands it out, a wire
+-- of fixed lines, and printers that record. Nothing here is built outside tests.
+
+@cfg test
+import std::collections::{HashMap, VecDeque}
+
+@cfg test
+import std::sync::{Arc, Mutex, PoisonError}
+
+@cfg test
+import std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering}
+
+@cfg test
+import id_effect::{Effect, Layer, Never, fail, succeed, sync}
+
+@cfg test
+import serde_json::{Value, json}
+
+@cfg test
+import crate::ports::{Dap, Debugger, Exit, Exiting, Launcher, Lines, Printer, Starting, Stderr, Stdout, Wire, env}
+
+-- The scripted adapter. `refuse` names a command it answers with a failure.
+@cfg test
+@derive Default
+pub data Script
+  pub sent      (Mutex (Vec String))
+  pub replies   (Mutex (HashMap i64 Value))
+  pub events    (Mutex (VecDeque Value))
+  pub output    (Mutex String)
+  pub seq       AtomicI64
+  pub continues AtomicI64
+  pub closed    AtomicBool
+  pub refuse    String
+  pub quiet     bool
+
+@cfg test
+pub script : &str -> bool -> Arc Script
+script refuse quiet = Arc::new $ Script {
+  refuse = refuse.to_string (),
+  quiet,
+  ...Script::default ()
+}
+
+@cfg test
+event : &str -> Value -> Value
+event name body = json!({"type": "event", "event": name, "body": body})
+
+@cfg test
+stopped_event : &str -> &str -> Value
+stopped_event reason description = event "stopped" (json!({"reason": reason, "threadId": 1, "description": description}))
+
+@cfg test
+frames : i64 -> Value
+frames levels =
+  all = [json!({"id": 10, "name": "add", "line": 4, "source": {"path": "/w/src/main.rs"}}), json!({"id": 11, "name": "main", "line": 9, "source": {"path": "/w/src/main.rs"}}), json!({"id": 12, "name": "lang_start", "line": 1, "source": {"path": "/rustc/h/library/std/src/rt.rs"}})].to_vec ()
+  taken = (all.into_iter ().take ((usize::try_from levels).unwrap_or 0)).collect () : Vec Value
+  json!({"stackFrames": taken})
+
+@cfg test
+variables : i64 -> Value
+variables reference =
+  | reference == 100 = json!({"variables": [{"name": "a", "value": "2", "type": "i64", "variablesReference": 0}, {"name": "p", "value": "Point", "type": "Point", "variablesReference": 101}]})
+  | reference == 101 = json!({"variables": [{"name": "x", "value": "1", "type": "i64", "variablesReference": 0}]})
+  | _                = json!({"variables": []})
+
+@cfg test
+breakpoints : &Value -> Value
+breakpoints args =
+  none  = Vec::new ()
+  asked = (args["breakpoints"].as_array ()).unwrap_or (&none)
+  each  = (asked.iter ().map (\b -> placed b)).collect () : Vec Value
+  json!({"breakpoints": each})
+
+@cfg test
+placed : &Value -> Value
+placed b =
+  | b["condition"].is_string () = json!({"verified": false, "message": "no code here"})
+  | b["line"] == 99             = json!({})
+  | _                           = json!({"verified": true, "line": b["line"]})
+
+-- What the adapter does on a request: the response body, and what it emits.
+@cfg test
+behaved : &Script -> &str -> &Value -> Value
+behaved s command args =
+  push = \e -> (s.events.lock ().unwrap_or_else PoisonError::into_inner).push_back e
+  | command == "launch" || command == "attach" =
+    | s.refuse != "initialized" = push (event "initialized" (json!({})))
+
+    json!({})
+  | command == "configurationDone" =
+    (s.output.lock ().unwrap_or_else PoisonError::into_inner).push_str "hello\n"
+    | !s.quiet = push (stopped_event "breakpoint" "breakpoint 1.1")
+
+    json!({})
+  | command == "setBreakpoints" = breakpoints args
+  | command == "stackTrace"     = frames ((args["levels"].as_i64 ()).unwrap_or 20)
+  | command == "scopes"         = json!({"scopes": [{"name": "Locals", "variablesReference": 100}]})
+  | command == "variables"      = variables ((args["variablesReference"].as_i64 ()).unwrap_or 0)
+  | command == "evaluate"       = json!({"result": "5", "type": "i64"})
+  | command == "continue"       =
+    | s.continues.fetch_add 1 Ordering::SeqCst == 0 = push (event "exited" (json!({"exitCode": 0})))
+
+    json!({})
+  | command == "next" || command == "stepIn" || command == "stepOut" || command == "pause" =
+    push (stopped_event "step" "")
+    json!({})
+  | _ = json!({})
+
+@cfg test
+answered : &Script -> String -> Value -> i64
+answered s command args =
+  seq  = s.seq.fetch_add 1 Ordering::SeqCst + 1
+  (s.sent.lock ().unwrap_or_else PoisonError::into_inner).push (command.clone ())
+  ok   = command != s.refuse
+  body = behaved s (&command) (&args)
+  response = json!({"type": "response", "request_seq": seq, "command": command, "success": ok, "message": "refused", "body": body})
+  (s.replies.lock ().unwrap_or_else PoisonError::into_inner).insert seq response
+  seq
+
+@cfg test
+reply_of : &Script -> i64 -> Effect Value String
+reply_of s seq =
+  | (s.replies.lock ().unwrap_or_else PoisonError::into_inner).remove (&seq) is Some r = succeed r
+  | _                                                                                 = fail ("no answer to request {seq}")
+
+@cfg test
+event_of : &Script -> &[String] -> Option Value
+event_of s names =
+  mut queue = s.events.lock ().unwrap_or_else PoisonError::into_inner
+  at = queue.iter ().position (\e -> names.iter ().any (\n -> e["event"] == n.as_str ()))
+  at.and_then (\i -> queue.remove i)
+
+@cfg test
+instance Dap (Arc Script)
+  send : &Self -> String -> Value -> Effect i64 String
+  send it command args = succeed (answered it command args)
+
+  reply : &Self -> i64 -> u64 -> Effect Value String
+  reply it seq _ms = reply_of it seq
+
+  event : &Self -> Vec String -> u64 -> Effect (Option Value) String
+  event it names _ms = succeed (event_of it (&names))
+
+  output : &Self -> Effect String Never
+  output it = succeed (std::mem::take (&mut *(it.output.lock ().unwrap_or_else PoisonError::into_inner)))
+
+  close : &Self -> Effect () Never
+  close it =
+    it.closed.store true Ordering::SeqCst
+    succeed (())
+
+-- Hands out one script; a command starting with `missing` cannot be started.
+@cfg test
+pub data FakeLauncher
+  pub script  (Arc Script)
+  pub scoped  bool
+  pub started (Mutex (Vec (Vec String)))
+
+@cfg test
+instance Starting FakeLauncher
+  start : &Self -> Vec String -> String -> Effect Debugger String
+  start it command _cwd =
+    (it.started.lock ().unwrap_or_else PoisonError::into_inner).push (command.clone ())
+    | command.last ().is_some_and (\c -> c.contains "missing") = fail ("cannot start the debug adapter `missing`".to_string ())
+    | _ = succeed (Debugger {
+      inner = Arc::new (Arc::clone (&it.script)),
+    })
+
+  scoped : &Self -> Effect bool Never
+  scoped it = succeed it.scoped
+
+@cfg test
+pub launcher_of : Arc Script -> bool -> Arc FakeLauncher
+launcher_of s scoped = Arc::new $ FakeLauncher {
+  script = s,
+  scoped,
+  started = Mutex::new $ Vec::new (),
+}
+
+@cfg test
+pub data FakeLines
+  pub input  (Mutex (VecDeque String))
+  pub output (Mutex (Vec String))
+
+@cfg test
+instance Lines (Arc FakeLines)
+  next : &Self -> Effect (Option String) Never
+  next it = succeed ((it.input.lock ().unwrap_or_else PoisonError::into_inner).pop_front ())
+
+  send : &Self -> String -> Effect () Never
+  send it text =
+    (it.output.lock ().unwrap_or_else PoisonError::into_inner).push text
+    succeed (())
+
+@cfg test
+pub data Recorder
+  pub text (Arc (Mutex String))
+
+@cfg test
+instance Printer Recorder
+  print : &Self -> String -> Effect () Never
+  print it text =
+    kept = Arc::clone $ &it.text
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+
+@cfg test
+pub data StatusRecorder
+  pub code (Arc AtomicU8)
+
+@cfg test
+instance Exiting StatusRecorder
+  exit : &Self -> u8 -> Effect () Never
+  exit it code =
+    it.code.store code Ordering::SeqCst
+    succeed (())
+
+-- What a run printed, the lines it answered, and the status it set.
+@cfg test
+@derive Debug Clone
+pub data Ran
+  pub out   String
+  pub err   String
+  pub lines (Vec Value)
+  pub code  u8
+
+-- Runs the program with these arguments, these wire lines and this launcher.
+@cfg test
+pub ran : &[&str] -> Vec Value -> Arc FakeLauncher -> Ran
+ran args lines launcher =
+  out  = Arc::new $ Mutex::new $ String::new ()
+  err  = Arc::new $ Mutex::new $ String::new ()
+  code = Arc::new $ AtomicU8::new 255
+  wire = Arc::new $ FakeLines {
+    input = Mutex::new ((lines.iter ().map (\l -> l.to_string ())).collect ()),
+    output = Mutex::new $ Vec::new (),
+  }
+  printed = Stdout {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &out,
+    }),
+  }
+  warned = Stderr {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &err,
+    }),
+  }
+  status = Exit {
+    inner = Arc::new (StatusRecorder {
+      code = Arc::clone $ &code,
+    }),
+  }
+  wired = Wire {
+    inner = Arc::new (Arc::clone $ &wire),
+  }
+  launching = Launcher {
+    inner = launcher,
+  }
+  layer = Layer::succeed $ env printed warned status wired launching
+  argv = (args.iter ().map (\a -> a.to_string ())).collect () : Vec String
+  _exit = id_effect::run_test $ (crate::app::program argv ("/w".to_string ())).provide_layer layer
+  answered_lines = (wire.output.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  Ran {
+    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    lines = (answered_lines.iter ().map (\l -> (serde_json::from_str (l)).unwrap_or Value::Null)).collect (),
+    code = code.load Ordering::SeqCst,
+  }
+
+-- A tools/call line.
+@cfg test
+pub called : i64 -> &str -> Value -> Value
+called id name args = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+
+-- A call's text, and whether it is an error.
+@cfg test
+pub text_of : &Value -> (String, bool)
+text_of line = (((line["result"]["content"][0]["text"].as_str ()).unwrap_or "").to_string (), line["result"]["isError"] == true)

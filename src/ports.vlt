@@ -1,11 +1,12 @@
 -- The capabilities: every way the program touches the world, as a trait whose
--- methods return an Effect, behind a newtype that is the capability's identity
--- in the environment. `live.vlt` holds the real ones; `app.vlt`'s tests
--- provide in-memory ones through the same traits.
+-- methods return an Effect, behind a newtype that is the capability's identity.
+-- `live.vlt` holds the real ones; the tests provide in-memory ones through the
+-- same traits.
 
 import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
+import serde_json::Value
 
 -- Where text goes.
 pub class Printer
@@ -14,6 +15,30 @@ pub class Printer
 -- The status the program exits with.
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
+
+-- The MCP wire: one line in (None once it is closed), one line out.
+pub class Lines
+  next : &Self -> Effect (Option String) Never
+  send : &Self -> String -> Effect () Never
+
+-- One running debug adapter. `send` writes a request and answers its sequence
+-- number; `reply` waits up to `ms` for that request's response; `event` waits
+-- up to `ms` for the first event named in `names` (None when time runs out),
+-- keeping the others' program output; `output` hands that output over once;
+-- `close` ends the adapter and its debuggee.
+pub class Dap
+  send   : &Self -> String -> Value -> Effect i64 String
+  reply  : &Self -> i64 -> u64 -> Effect Value String
+  event  : &Self -> Vec String -> u64 -> Effect (Option Value) String
+  output : &Self -> Effect String Never
+  close  : &Self -> Effect () Never
+
+-- Starting adapters: `start` runs a command line in a work dir and talks DAP
+-- with it; `scoped` says whether a memory-capped user scope (systemd-run
+-- --user --scope) can be had here.
+pub class Starting
+  start  : &Self -> Vec String -> String -> Effect Debugger String
+  scoped : &Self -> Effect bool Never
 
 @derive Clone
 pub newtype Stdout = Stdout
@@ -27,7 +52,19 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype Wire = Wire
+  pub inner (Arc (dyn Lines + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+@derive Clone
+pub newtype Debugger = Debugger
+  pub inner (Arc (dyn Dap + Send + Sync))
+
+@derive Clone
+pub newtype Launcher = Launcher
+  pub inner (Arc (dyn Starting + Send + Sync))
+
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Wire, Launcher)
+
+pub env : Stdout -> Stderr -> Exit -> Wire -> Launcher -> AppEnv
+env out err exit wire launcher = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new wire) (HCons (Arc::new launcher) HNil))))

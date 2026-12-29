@@ -1,24 +1,55 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status, the MCP wire on
+-- stdin/stdout, and debug adapters as child processes. Plus `start`, which
+-- runs the program on them. This is the only file that touches the machine.
 --
--- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- An adapter runs in its own process group, inside a memory-capped user
+-- scope when there is one; the debuggee is its child, so closing a session
+-- kills the group and nothing is left behind.
 
-import std::io::Write
-import std::process::ExitCode
-import std::sync::Arc
-import std::sync::atomic::{AtomicU8, Ordering}
+import std::collections::{HashMap, VecDeque}
+import std::io::{BufRead, Read, Write}
+import std::os::fd::AsRawFd
+import std::os::unix::process::CommandExt
+import std::process::{Child, ChildStdin, ChildStdout, ExitCode, Stdio}
+import std::sync::{Arc, Mutex, PoisonError}
+import std::sync::atomic::{AtomicI64, AtomicU8, Ordering}
+import std::time::{Duration, Instant}
 
 import id_effect::{Effect, Layer, Never, sync}
+import serde_json::{Value, json}
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::dap::output_of
+import crate::ports::{AppEnv, Dap, Debugger, Exit, Exiting, Launcher, Lines, Printer, Starting, Stderr, Stdout, Wire, env}
+import crate::wire::{Unframed, framed, unframed}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
 
--- Written whole; a closed pipe is not worth a panic.
+-- The program output a session keeps between reports.
+pub const MAX_OUTPUT : usize = 65536
+
+-- The events a session waits for; the rest are dropped as they come.
+pub const KEPT_EVENTS : [&str; 4] = ["initialized", "stopped", "exited", "terminated"]
+
+rust """
+  /// Whether `fd` has something to read (or has closed) within `ms`.
+  fn readable(fd: i32, ms: i32) -> bool {
+      let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+      // SAFETY: one pollfd on the stack, valid for the whole call.
+      let n = unsafe { libc::poll(&mut p, 1, ms) };
+      n > 0
+  }
+
+  /// SIGKILL to the process group `pid` leads (the adapter and the debuggee).
+  fn kill_group(pid: i32) {
+      // SAFETY: kill(2) on a process group this program started.
+      unsafe {
+          libc::kill(-pid, libc::SIGKILL);
+      }
+  }
+"""
+
 data StdoutPrinter = StdoutPrinter
 
 instance Printer StdoutPrinter
@@ -38,7 +69,6 @@ written sink text =
   (sink.flush ()).ok ()
   ()
 
--- The status, kept for `start` to return.
 data LiveExit
   code (Arc AtomicU8)
 
@@ -47,6 +77,235 @@ instance Exiting LiveExit
   exit it code =
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
+
+-- The MCP wire: stdin lines in, stdout lines out.
+data StdioLines = StdioLines
+
+instance Lines StdioLines
+  next : &Self -> Effect (Option String) Never
+  next it = sync $ move \-> read_line ()
+
+  send : &Self -> String -> Effect () Never
+  send it text = sync $ move \-> written (std::io::stdout ().lock ()) "{text}\n"
+
+read_line : Option String
+read_line =
+  mut line = String::new ()
+  | (std::io::stdin ().lock ()).read_line (&mut line) is Ok n && n > 0 = Some line
+  | _                                                                  = None
+
+-- What an adapter has said that nobody has taken yet.
+@derive Default
+data Inbox
+  bytes     (Vec u8)
+  responses (HashMap i64 Value)
+  events    (VecDeque Value)
+  output    String
+  ended     (Option String)
+
+-- One message from the adapter, filed.
+file_message : &mut Inbox -> Value -> ()
+file_message inbox message =
+  kind = (message["type"].as_str ()).unwrap_or ""
+  | kind == "response" = inbox.responses.insert ((message["request_seq"].as_i64 ()).unwrap_or 0) message
+  | kind == "event" =
+    name = (message["event"].as_str ()).unwrap_or ""
+    | output_of (&message) is Some text = kept_output inbox (&text)
+    | KEPT_EVENTS.contains (&name)      = inbox.events.push_back message
+  ()
+
+kept_output : &mut Inbox -> &str -> ()
+kept_output inbox text =
+  inbox.output.push_str text
+  | inbox.output.len () > MAX_OUTPUT =
+    mut cut = inbox.output.len () - MAX_OUTPUT
+    loop
+      | inbox.output.is_char_boundary cut =
+        break
+      cut += 1
+    inbox.output := inbox.output[cut..inbox.output.len ()].to_string ()
+  ()
+
+-- Every whole message at the front of the inbox's bytes, filed.
+filed : &mut Inbox -> ()
+filed inbox =
+  loop
+    front = unframed (&inbox.bytes)
+    | front is Unframed::Whole message used =
+      inbox.bytes.drain (0..used)
+      file_message inbox message
+    | front is Unframed::Broken why =
+      inbox.ended := Some why
+      break
+    | _ =
+      break
+  ()
+
+data LiveDap
+  child  (Mutex Child)
+  input  (Mutex ChildStdin)
+  output (Mutex ChildStdout)
+  inbox  (Mutex Inbox)
+  seq    AtomicI64
+  pid    i32
+
+-- Reads what the adapter wrote within `ms`, if anything, and files it.
+pumped : &LiveDap -> u64 -> ()
+pumped d ms =
+  mut out = d.output.lock ().unwrap_or_else PoisonError::into_inner
+  wait = (i32::try_from ms).unwrap_or 1000
+  | readable (out.as_raw_fd ()) wait =
+    mut chunk : Vec u8 = vec!(0; 65536)
+    got = out.read (&mut chunk)
+    mut inbox = d.inbox.lock ().unwrap_or_else PoisonError::into_inner
+    | got is Ok n && n > 0 =
+      inbox.bytes.extend_from_slice (&chunk[0..n])
+      filed (&mut inbox)
+    | _ = inbox.ended := Some "the debug adapter ended".to_string ()
+  ()
+
+-- What is left of a deadline, in ms (0 when it has passed).
+left : Instant -> u64
+left deadline = (u64::try_from ((deadline.saturating_duration_since (Instant::now ())).as_millis ())).unwrap_or 0
+
+-- A response taken from the inbox, read for until `ms` pass.
+response_within : &LiveDap -> i64 -> u64 -> Result Value String
+response_within d seq ms =
+  deadline = Instant::now () + Duration::from_millis ms
+  loop
+    mut inbox = d.inbox.lock ().unwrap_or_else PoisonError::into_inner
+    | inbox.responses.remove (&seq) is Some r =
+      return Ok r
+    | &inbox.ended is Some why =
+      return Err why.clone ()
+    drop inbox
+    remaining = left deadline
+    | remaining == 0 =
+      return Err "no answer from the debug adapter within {ms} ms".to_string ()
+    pumped d remaining
+
+-- An event named in `names`, taken from the inbox, read for until `ms` pass.
+event_within : &LiveDap -> &[String] -> u64 -> Result (Option Value) String
+event_within d names ms =
+  deadline = Instant::now () + Duration::from_millis ms
+  loop
+    mut inbox = d.inbox.lock ().unwrap_or_else PoisonError::into_inner
+    at = inbox.events.iter ().position (\e -> names.iter ().any (\n -> e["event"] == n.as_str ()))
+    | at is Some i =
+      return Ok (inbox.events.remove i)
+    | &inbox.ended is Some why =
+      return Err why.clone ()
+    drop inbox
+    remaining = left deadline
+    | remaining == 0 =
+      return Ok None
+    pumped d remaining
+
+sent_request : &LiveDap -> String -> Value -> Result i64 String
+sent_request d command args =
+  seq = d.seq.fetch_add 1 Ordering::SeqCst
+  message = json!({"seq": seq, "type": "request", "command": command, "arguments": args})
+  mut input = d.input.lock ().unwrap_or_else PoisonError::into_inner
+  (((input.write_all (&framed (&message))).and_then (\_ -> input.flush ())).map_err (\e -> "the debug adapter's input: {e}"))?
+  Ok seq
+
+closed : &LiveDap -> ()
+closed d =
+  kill_group d.pid
+  mut child = d.child.lock ().unwrap_or_else PoisonError::into_inner
+  (child.kill ()).ok ()
+  (child.wait ()).ok ()
+  ()
+
+instance Dap (Arc LiveDap)
+  send : &Self -> String -> Value -> Effect i64 String
+  send it command args =
+    d = Arc::clone it
+    id_effect::suspend $ move \-> from_result (sent_request (&d) command args)
+
+  reply : &Self -> i64 -> u64 -> Effect Value String
+  reply it seq ms =
+    d = Arc::clone it
+    id_effect::suspend $ move \-> from_result (response_within (&d) seq ms)
+
+  event : &Self -> Vec String -> u64 -> Effect (Option Value) String
+  event it names ms =
+    d = Arc::clone it
+    id_effect::suspend $ move \-> from_result (event_within (&d) (&names) ms)
+
+  output : &Self -> Effect String Never
+  output it =
+    d = Arc::clone it
+    sync $ move \-> std::mem::take (&mut (d.inbox.lock ().unwrap_or_else PoisonError::into_inner).output)
+
+  close : &Self -> Effect () Never
+  close it =
+    d = Arc::clone it
+    sync $ move \-> closed (&d)
+
+-- A blocking step that may fail, as an effect.
+from_result : given <A: Send + 'static> Result A String -> Effect A String
+from_result r =
+  | r is Ok a  = id_effect::succeed a
+  | r is Err e = id_effect::fail e
+
+data LiveLauncher
+  scope (Mutex (Option bool))
+
+-- Whether `systemd-run --user --scope` works here (VDAP_SCOPE=0 turns it off).
+scope_works : bool
+scope_works =
+  | std::env::var "VDAP_SCOPE" is Ok v && v == "0" = false
+  | _ =
+    mut probe = std::process::Command::new "systemd-run"
+    probe.args (["--user", "--scope", "-q", "-p", crate::dap::MEMORY_MAX, "--", "true"])
+    probe.stdin (Stdio::null ())
+    probe.stdout (Stdio::null ())
+    probe.stderr (Stdio::null ())
+    (probe.status ()).is_ok_and (\s -> s.success ())
+
+spawned : Vec String -> String -> Result Debugger String
+spawned command cwd =
+  Some program = command.first () else return Err "no adapter command".to_string ()
+  mut c = std::process::Command::new program
+  c.args (&command[1..command.len ()])
+  dir =
+    | cwd.is_empty () = ".".to_string ()
+    | _               = cwd
+  c.current_dir dir
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  c.stderr (Stdio::null ())
+  c.process_group 0
+  shown = command.join " "
+  mut child = ((c.spawn ()).map_err (\e -> "cannot start the debug adapter `{shown}`: {e}; lldb ships lldb-dap, Voltaic ships `voltaic dap`"))?
+  Some input = child.stdin.take () else return Err "the debug adapter's input could not be opened".to_string ()
+  Some output = child.stdout.take () else return Err "the debug adapter's output could not be opened".to_string ()
+  pid = (i32::try_from (child.id ())).unwrap_or 0
+  live = Arc::new $ LiveDap {
+    child = Mutex::new child,
+    input = Mutex::new input,
+    output = Mutex::new output,
+    inbox = Mutex::new $ Inbox::default (),
+    seq = AtomicI64::new 1,
+    pid,
+  }
+  Ok (Debugger {
+    inner = Arc::new live,
+  })
+
+instance Starting LiveLauncher
+  start : &Self -> Vec String -> String -> Effect Debugger String
+  start it command cwd = id_effect::suspend $ move \-> from_result (spawned command cwd)
+
+  scoped : &Self -> Effect bool Never
+  scoped it =
+    mut held = it.scope.lock ().unwrap_or_else PoisonError::into_inner
+    | *held is Some known = id_effect::succeed known
+    | _ =
+      works = scope_works ()
+      *held := Some works
+      id_effect::succeed works
 
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
@@ -58,6 +317,12 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (Wire {
+  inner = Arc::new StdioLines,
+}) (Launcher {
+  inner = Arc::new (LiveLauncher {
+    scope = Mutex::new None,
+  }),
 })
 
 -- The program, on the live environment, with this process's arguments.
@@ -65,10 +330,34 @@ pub start : ExitCode
 start =
   code = Arc::new $ AtomicU8::new DIED
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  cwd  = (std::env::current_dir ()).map_or (String::new ()) (\p -> p.to_string_lossy ().into_owned ())
+  _ran = ((program (args.collect ()) cwd).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
-test "the live capabilities print and keep the status"
+test "messages are filed: responses by request, kept events, program output"
+  mut inbox = Inbox::default ()
+  inbox.bytes.extend (framed (&json!({"type": "response", "request_seq": 3, "success": true})))
+  inbox.bytes.extend (framed (&json!({"type": "event", "event": "module"})))
+  inbox.bytes.extend (framed (&json!({"type": "event", "event": "stopped", "body": {"threadId": 1}})))
+  inbox.bytes.extend (framed (&json!({"type": "event", "event": "output", "body": {"category": "stdout", "output": "hi"}})))
+  inbox.bytes.extend_from_slice (b"Content-Length: 9")
+  filed (&mut inbox)
+  assert! \-> inbox.responses.contains_key (&3)
+  assert_eq! \-> inbox.events.len () \-> 1
+  assert_eq! \-> inbox.output \-> "hi"
+  assert_eq! \-> inbox.bytes.len () \-> 17
+  assert! \-> inbox.ended.is_none ()
+  inbox.bytes := b"Content-Length: 1\r\n\r\nx".to_vec ()
+  filed (&mut inbox)
+  assert! \-> inbox.ended.is_some ()
+
+test "output is kept up to its cap, cut on a character boundary"
+  mut inbox = Inbox::default ()
+  kept_output (&mut inbox) (&"é".repeat MAX_OUTPUT)
+  assert! \-> inbox.output.len () <= MAX_OUTPUT
+  assert! \-> inbox.output.chars ().all (\c -> c == 'é')
+
+test "the live printers and the status"
   out = (StdoutPrinter.print (String::new ())).block_on ()
   assert! \-> matches!(out, id_effect::Exit::Success(()))
   err = (StderrPrinter.print (String::new ())).block_on ()
@@ -80,3 +369,25 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+
+test "an adapter that cannot be started is said so; one that ends is noticed"
+  missing = (spawned (["/nonexistent/adapter".to_string ()].to_vec ()) (String::new ()))
+  assert! \-> missing.is_err_and (\e -> e.contains "cannot start the debug adapter")
+  assert! \-> (spawned (Vec::new ()) (String::new ())).is_err ()
+  cat = (spawned (["cat".to_string ()].to_vec ()) ("/".to_string ())).expect "cat runs"
+  seq = (cat.inner.send ("ping".to_string ()) (json!({}))).block_on ()
+  assert! \-> matches!(seq, id_effect::Exit::Success(1))
+  -- `cat` echoes the request, which is not a response: the wait runs out.
+  echoed = (cat.inner.reply 1 200).block_on ()
+  assert! \-> matches!(echoed, id_effect::Exit::Failure(_))
+  none = (cat.inner.event (["stopped".to_string ()].to_vec ()) 100).block_on ()
+  assert! \-> matches!(none, id_effect::Exit::Success(None))
+  _closed = (cat.inner.close ()).block_on ()
+  gone = (cat.inner.reply 9 1000).block_on ()
+  assert! \-> matches!(gone, id_effect::Exit::Failure(_))
+  launcher = LiveLauncher {
+    scope = Mutex::new None,
+  }
+  first  = (launcher.scoped ()).block_on ()
+  second = (launcher.scoped ()).block_on ()
+  assert_eq! \-> format!("{first:?}") \-> format!("{second:?}")

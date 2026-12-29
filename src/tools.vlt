@@ -1,0 +1,75 @@
+-- The MCP tools: their names, descriptions and argument schemas (pure), and
+-- reading their arguments.
+
+import serde_json::{Value, json}
+
+pub const NAMES : [&str; 10] = ["launch", "attach", "break", "continue", "step", "pause", "stack", "vars", "eval", "stop"]
+
+prop : &str -> &str -> Value
+prop kind text = json!({"type": kind, "description": text})
+
+tool : &str -> &str -> Value -> Vec (&str) -> Value
+tool name text props required = json!({"name": name, "description": text, "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
+
+session_prop : Value
+session_prop = prop "string" "the session (default: the latest)"
+
+wait_prop : Value
+wait_prop = prop "integer" "seconds to wait for a stop (default 30)"
+
+breaks_prop : Value
+breaks_prop = json!({"type": "array", "items": {"type": "string"}, "description": "breakpoints, each FILE:LINE or FILE:LINE if CONDITION; FILE relative to cwd"})
+
+adapter_prop : Value
+adapter_prop = prop "string" "lldb, voltaic, or a path to a DAP adapter (default: voltaic when a breakpoint is in a .vlt file, else lldb)"
+
+pub definitions : Vec Value
+definitions = [
+  tool "launch" "Start a program under the debugger. With breaks it runs to the first one; without, it stops at entry. Answers the session id and the first stop (reason, file:line, top 3 frames, locals)." (json!({"program": prop("string", "the executable"), "args": {"type": "array", "items": {"type": "string"}}, "cwd": prop("string", "work dir (default: vdap's)"), "adapter": adapter_prop(), "breaks": breaks_prop(), "wait": wait_prop()})) (["program"].to_vec ()),
+  tool "attach" "Attach the debugger to a running process. Answers the session id and the stop, if it stops." (json!({"pid": prop("integer", "the process id"), "cwd": prop("string", "work dir for relative paths"), "adapter": adapter_prop(), "breaks": breaks_prop(), "wait": prop("integer", "seconds to wait for a stop (default 2)")})) (["pid"].to_vec ()),
+  tool "break" "Add a breakpoint (the file's others stay). Answers where it landed, or that it is pending." (json!({"file": prop("string", "the source file, relative to the session's cwd"), "line": prop("integer", "the line"), "condition": prop("string", "stop only when this is true"), "session": session_prop()})) (["file", "line"].to_vec ()),
+  tool "continue" "Run until the next stop; answers it." (json!({"session": session_prop(), "wait": wait_prop()})) (Vec::new ()),
+  tool "step" "Step over (default), in or out; answers the stop." (json!({"how": {"type": "string", "enum": ["over", "in", "out"]}, "session": session_prop(), "wait": wait_prop()})) (Vec::new ()),
+  tool "pause" "Interrupt a running program; answers the stop." (json!({"session": session_prop()})) (Vec::new ()),
+  tool "stack" "The stopped thread's frames: #N name at file:line." (json!({"depth": prop("integer", "frames (default 20)"), "session": session_prop()})) (Vec::new ()),
+  tool "vars" "A frame's locals, values clipped; depth opens structs." (json!({"frame": prop("integer", "frame number from stack (default 0)"), "depth": prop("integer", "levels to open (default 1)"), "session": session_prop()})) (Vec::new ()),
+  tool "eval" "Evaluate an expression in a frame." (json!({"expr": prop("string", "the expression"), "frame": prop("integer", "frame number (default 0)"), "session": session_prop()})) (["expr"].to_vec ()),
+  tool "stop" "End the session: the debuggee is killed, the adapter ends." (json!({"session": session_prop()})) (Vec::new ())
+].to_vec ()
+
+-- A string argument, or "".
+pub text_arg : &Value -> &str -> String
+text_arg args key = ((args[key].as_str ()).unwrap_or "").to_string ()
+
+-- An integer argument, or the default.
+pub int_arg : &Value -> &str -> i64 -> i64
+int_arg args key fallback = (args[key].as_i64 ()).unwrap_or fallback
+
+-- A list of strings argument.
+pub list_arg : &Value -> &str -> Vec String
+list_arg args key =
+  | args[key].as_array () is Some items = (items.iter ().filter_map (\i -> i.as_str ().map (\s -> s.to_string ()))).collect ()
+  | _                                   = Vec::new ()
+
+-- A wait in seconds, as milliseconds, at least 1 s and at most 10 min.
+pub wait_ms : &Value -> i64 -> u64
+wait_ms args fallback =
+  secs = (int_arg args "wait" fallback).clamp 1 600
+  (u64::try_from secs).unwrap_or 30 * 1000
+
+test "ten tools, each with an object schema"
+  defs = definitions ()
+  assert_eq! \-> defs.len () \-> NAMES.len ()
+  assert! \-> ((defs.iter ()).zip (NAMES.iter ())).all (\(d, n) -> d["name"] == *n && d["inputSchema"]["type"] == "object")
+
+test "arguments: text, integers, lists, waits"
+  a = json!({"program": "/p", "line": 4, "breaks": ["a.rs:1", 2], "wait": 0})
+  assert_eq! \-> text_arg (&a) "program" \-> "/p"
+  assert_eq! \-> text_arg (&a) "cwd" \-> ""
+  assert_eq! \-> int_arg (&a) "line" 0 \-> 4
+  assert_eq! \-> int_arg (&a) "frame" 7 \-> 7
+  assert_eq! \-> list_arg (&a) "breaks" \-> ["a.rs:1".to_string ()].to_vec ()
+  assert! \-> (list_arg (&a) "args").is_empty ()
+  assert_eq! \-> wait_ms (&a) 30 \-> 1000
+  assert_eq! \-> wait_ms (&json!({})) 30 \-> 30000
+  assert_eq! \-> wait_ms (&json!({"wait": 9999})) 30 \-> 600000

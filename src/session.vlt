@@ -1,0 +1,388 @@
+-- One debug session over the `Dap` capability: the DAP conversation behind each
+-- tool. The order of a launch is the protocol's: initialize, launch (answered
+-- whenever the adapter likes), the `initialized` event, the breakpoints,
+-- configurationDone, then the first stop. Every stop is reported the same way:
+-- why and where, the top frames, frame 0's locals, the program's output.
+
+import std::collections::BTreeMap
+import std::sync::{Arc, Mutex, PoisonError}
+
+import id_effect::{Concurrency, Effect, all, fail, succeed}
+import serde_json::Value
+
+import crate::dap::{Bp, Frame, Stop, TOP_FRAMES, Var, adapter_for, adapter_name, attach_args, breakpoints_args, command_of, disconnect_args, eval_args, failure_of, frame_args, frames_of, initialize_args, launch_args, locals_of, parse_break, relative, render_stop, render_vars, stack_args, stop_of, thread_args, vars_args, vars_of}
+import crate::ports::{Debugger, Launcher}
+
+-- How long a request may take to be answered.
+pub const ASK_MS : u64 = 15000
+
+-- How long a run waits for a stop by default.
+pub const WAIT_MS : u64 = 30000
+
+-- The most variables one `vars` answer lists.
+pub const MAX_VARS : usize = 200
+
+@derive Clone
+pub data Session
+  pub id      String
+  pub adapter String
+  pub dap     Debugger
+  pub cwd     String
+  thread      (Arc (Mutex i64))
+  breaks      (Arc (Mutex (BTreeMap String (Vec Bp))))
+
+pub session_of : String -> String -> Debugger -> String -> Session
+session_of id adapter dap cwd = Session {
+  id,
+  adapter,
+  dap,
+  cwd,
+  thread = Arc::new $ Mutex::new 0,
+  breaks = Arc::new $ Mutex::new $ BTreeMap::new (),
+}
+
+-- What a launch asks for.
+@derive Debug Clone PartialEq Eq
+pub data Spec
+  pub program String
+  pub args    (Vec String)
+  pub cwd     String
+  pub adapter String
+  pub breaks  (Vec String)
+  pub wait    u64
+
+-- The thread the last stop was on.
+pub thread_of : &Session -> i64
+thread_of s = *(s.thread.lock ().unwrap_or_else PoisonError::into_inner)
+
+keep_thread : &Session -> i64 -> ()
+keep_thread s thread =
+  mut held = s.thread.lock ().unwrap_or_else PoisonError::into_inner
+  *held := thread
+  ()
+
+-- A path the agent gave, made absolute against the work dir.
+pub absolute : &str -> &str -> String
+absolute file cwd =
+  | file.starts_with '/' || cwd.is_empty () = file.to_string ()
+  | _                                       = "{cwd.trim_end_matches '/'}/{file}"
+
+-- Adds a breakpoint to its file's list (replacing one on the same line) and
+-- answers the file's whole list, which is what setBreakpoints takes.
+pub added : &Session -> String -> Bp -> Vec Bp
+added s file bp =
+  mut held = s.breaks.lock ().unwrap_or_else PoisonError::into_inner
+  list = (held.entry file).or_default ()
+  list.retain (\b -> b.line != bp.line)
+  list.push bp
+  list.clone ()
+
+-- A setBreakpoints answer, one line a breakpoint.
+pub render_breaks : &str -> &[Bp] -> &Value -> &str -> String
+render_breaks file asked body cwd =
+  shown = relative file cwd
+  none  = Vec::new ()
+  landed = (body["breakpoints"].as_array ()).unwrap_or (&none)
+  lines = (asked.iter ().enumerate ().map (\(i, b) -> break_line (&shown) b (landed.get i))).collect () : Vec String
+  lines.join "\n"
+
+break_line : &str -> &Bp -> Option &Value -> String
+break_line file b landed =
+  when =
+    | &b.condition is Some c = " if {c}"
+    | _                     = String::new ()
+  | landed is Some g && g["verified"].as_bool () == Some true =
+    at = (g["line"].as_i64 ()).unwrap_or b.line
+    "break {file}:{at}{when}"
+  | landed is Some g =
+    why = (g["message"].as_str ()).unwrap_or "not yet resolved"
+    "break {file}:{b.line}{when} (pending: {why})"
+  | _ = "break {file}:{b.line}{when} (pending)"
+
+-- A request, and its response's body (a failed response is a failure).
+pub request : &Debugger -> &str -> Value -> Effect Value String
+request d command args =
+  d2 = d.clone ()
+  (d.inner.send (command.to_string ()) args).flat_map (move \seq -> answered d2 seq)
+
+answered : Debugger -> i64 -> Effect Value String
+answered d seq = (d.inner.reply seq ASK_MS).flat_map checked
+
+checked : Value -> Effect Value String
+checked response =
+  | failure_of (&response) is Some why = fail why
+  | _                                  = succeed (response["body"].clone ())
+
+-- The top `levels` frames of a thread.
+pub stack : &Session -> i64 -> i64 -> Effect (Vec Frame) String
+stack s thread levels = (request (&s.dap) "stackTrace" (stack_args thread levels)).map (\b -> frames_of (&b))
+
+-- The variables behind a reference.
+pub children : &Debugger -> i64 -> Effect (Vec Var) String
+children d reference = (request d "variables" (vars_args reference)).map (\b -> vars_of (&b))
+
+-- A frame's locals.
+pub locals : &Debugger -> i64 -> Effect (Vec Var) String
+locals d frame =
+  d2 = d.clone ()
+  (request d "scopes" (frame_args frame)).flat_map (move \b -> locals_in d2 (locals_of (&b)))
+
+locals_in : Debugger -> Option i64 -> Effect (Vec Var) String
+locals_in d reference =
+  | reference is Some r = children (&d) r
+  | _                   = succeed (Vec::new ())
+
+-- The stop names a run waits for.
+pub stops : Vec String
+stops = (["stopped", "exited", "terminated"].iter ().map (\s -> s.to_string ())).collect ()
+
+-- An event, reported: a stop with its frames and locals; an exit or the end.
+pub reported : Session -> Value -> Effect String String
+reported s event =
+  stop = stop_of (&event)
+  | stop is Stop::Stopped _ thread _ =
+    keep_thread (&s) thread
+    s2 = s.clone ()
+    (stack (&s) thread TOP_FRAMES).flat_map (move \frames -> with_locals s2 stop frames)
+  | _ =
+    cwd = s.cwd.clone ()
+    (s.dap.inner.output ()).widen ().map (move \out -> render_stop (&stop) (&[]) (&[]) (&out) (&cwd))
+
+with_locals : Session -> Stop -> Vec Frame -> Effect String String
+with_locals s stop frames =
+  first = (frames.first ()).map (\f -> f.id)
+  s2 = s.clone ()
+  shown =
+    | first is Some id = locals (&s.dap) id
+    | _                = succeed (Vec::new ())
+  shown.flat_map (move \vars -> told s2 stop frames vars)
+
+told : Session -> Stop -> Vec Frame -> Vec Var -> Effect String String
+told s stop frames vars =
+  cwd = s.cwd.clone ()
+  (s.dap.inner.output ()).widen ().map (move \out -> render_stop (&stop) (&frames) (&vars) (&out) (&cwd))
+
+-- Waits up to `ms` for the next stop and reports it.
+pub awaited : Session -> u64 -> Effect String String
+awaited s ms =
+  s2 = s.clone ()
+  (s.dap.inner.event (stops ()) ms).flat_map (move \e -> stop_or_running s2 e ms)
+
+stop_or_running : Session -> Option Value -> u64 -> Effect String String
+stop_or_running s event ms =
+  | event is Some e = reported s e
+  | _               =
+    secs = ms / 1000
+    (s.dap.inner.output ()).widen ().map (move \out -> running secs (&out))
+
+pub running : u64 -> &str -> String
+running secs out =
+  head = "running: no stop within {secs}s; pause it, or continue to wait again"
+  | out.is_empty () = head.to_string ()
+  | _               = "{head}\noutput: {crate::dap::clip (out.trim_end ()) 400}"
+
+-- `break`: one more breakpoint in its file.
+pub set_break : Session -> String -> Effect String String
+set_break s spec =
+  | parse_break (&spec) is Err why = fail why
+  | parse_break (&spec) is Ok (file, bp) =
+    path = absolute (&file) (&s.cwd)
+    list = added (&s) (path.clone ()) bp
+    -- The file's whole list is sent; only the new one is told.
+    (file_breaks s path list).map (\t -> last_line (&t))
+
+file_breaks : Session -> String -> Vec Bp -> Effect String String
+file_breaks s path list =
+  cwd = s.cwd.clone ()
+  (request (&s.dap) "setBreakpoints" (breakpoints_args (&path) (&list))).map (move \b -> render_breaks (&path) (&list) (&b) (&cwd))
+
+-- Every file's breakpoints, sent; one line a breakpoint.
+all_breaks : Session -> Effect String String
+all_breaks s =
+  files = (s.breaks.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  steps = (files.into_iter ().map (\(path, list) -> file_breaks (s.clone ()) path list)).collect () : Vec (Effect String String)
+  (all steps Concurrency::Sequential).map (\lines -> lines.join "\n")
+
+-- The breakpoints a launch was landed, parsed and filed.
+pub planned : &Session -> &[String] -> Result () String
+planned s specs =
+  mut each = specs.iter ()
+  loop
+    Some spec = each.next () else break
+    (file, bp) = (parse_break spec)?
+    added s (absolute (&file) (&s.cwd)) bp
+  Ok (())
+
+-- The files a launch's breakpoints are in, for picking the adapter.
+pub files_of : &[String] -> Vec String
+files_of specs = (specs.iter ().filter_map (\b -> (parse_break b).ok ().map (\p -> p.0))).collect ()
+
+-- `launch` and `attach`: the adapter started (in a memory-capped scope where
+-- there is one) and the session configured. Any failure after the start
+-- closes the adapter.
+pub started : Launcher -> String -> Spec -> Option i64 -> Effect (Session, String) String
+started launcher id spec pid =
+  | adapter_for (&spec.adapter) (&files_of (&spec.breaks)) is Err why = fail why
+  | adapter_for (&spec.adapter) (&files_of (&spec.breaks)) is Ok adapter =
+    l2 = launcher.clone ()
+    name = adapter_name (&adapter)
+    (launcher.inner.scoped ()).widen ().flat_map (move \scoped -> spawned l2 id spec pid name (command_of (&adapter) scoped) scoped)
+
+spawned : Launcher -> String -> Spec -> Option i64 -> String -> Vec String -> bool -> Effect (Session, String) String
+spawned launcher id spec pid name command scoped =
+  cwd = spec.cwd.clone ()
+  (launcher.inner.start command cwd).flat_map (move \d -> configured (session_of id name d (spec.cwd.clone ())) spec pid scoped)
+
+configured : Session -> Spec -> Option i64 -> bool -> Effect (Session, String) String
+configured s spec pid scoped =
+  closer = s.dap.clone ()
+  s2 = s.clone ()
+  head =
+    | scoped = "session {s.id} ({s.adapter}, scope {crate::dap::MEMORY_MAX})"
+    | _      = "session {s.id} ({s.adapter}, no user scope here: not memory-capped)"
+  run = (conversation s spec pid).map (move \text -> (s2, "{head}\n{text}"))
+  run.catch (move \why -> (closer.inner.close ()).widen ().flat_map (move \_ -> fail why))
+
+conversation : Session -> Spec -> Option i64 -> Effect String String
+conversation s spec pid =
+  | planned (&s) (&spec.breaks) is Err why = fail why
+  | _ =
+    entry = spec.breaks.is_empty ()
+    begin =
+      | pid is Some p = attach_args p
+      | _             = launch_args (&spec.program) (&spec.args) (&spec.cwd) entry
+    command =
+      | pid.is_some () = "attach"
+      | _              = "launch"
+    s2 = s.clone ()
+    d = s.dap.clone ()
+    wait = spec.wait
+    ((request (&s.dap) "initialize" (initialize_args ())).flat_map (move \_ -> d.inner.send (command.to_string ()) begin)).flat_map (move \seq -> once_initialized s2 seq wait)
+
+once_initialized : Session -> i64 -> u64 -> Effect String String
+once_initialized s seq wait =
+  s2 = s.clone ()
+  (s.dap.inner.event (["initialized".to_string ()].to_vec ()) ASK_MS).flat_map (move \e -> configure s2 e seq wait)
+
+configure : Session -> Option Value -> i64 -> u64 -> Effect String String
+configure s initialized seq wait =
+  | initialized.is_none () = fail ("the adapter never sent `initialized`".to_string ())
+  | _ =
+    s2 = s.clone ()
+    (all_breaks s).flat_map (move \lines -> finish_configuring s2 lines seq wait)
+
+finish_configuring : Session -> String -> i64 -> u64 -> Effect String String
+finish_configuring s lines seq wait =
+  s2 = s.clone ()
+  s3 = s.clone ()
+  done = (request (&s.dap) "configurationDone" (Value::Object (serde_json::Map::new ()))).flat_map (move \_ -> answered (s2.dap.clone ()) seq)
+  done.flat_map (move \_ -> (awaited s3 wait).map (move \stop -> joined (&lines) (&stop)))
+
+pub joined : &str -> &str -> String
+joined a b =
+  | a.is_empty () = b.to_string ()
+  | _             = "{a}\n{b}"
+
+-- `continue`, `step` (`next`, `stepIn`, `stepOut`) and `pause`: the request on
+-- the last stop's thread, then the next stop.
+pub resumed : Session -> &str -> u64 -> Effect String String
+resumed s command ms =
+  s2 = s.clone ()
+  (request (&s.dap) command (thread_args (thread_of (&s)))).flat_map (move \_ -> awaited s2 ms)
+
+-- The step a `step` names.
+pub step_command : &str -> Result String String
+step_command how =
+  | how.is_empty () || how == "over" = Ok "next".to_string ()
+  | how == "in"                = Ok "stepIn".to_string ()
+  | how == "out"               = Ok "stepOut".to_string ()
+  | _                          = Err "step is over, in or out, not {how}"
+
+-- `stack`: the top `depth` frames of the last stop's thread.
+pub stacked : Session -> i64 -> Effect String String
+stacked s depth =
+  cwd = s.cwd.clone ()
+  (stack (&s) (thread_of (&s)) depth).map (move \frames -> crate::dap::render_frames (&frames) (&cwd))
+
+-- The id of frame N of the last stop's thread.
+pub frame_id : Session -> i64 -> Effect i64 String
+frame_id s n = (stack (&s) (thread_of (&s)) (n + 1)).flat_map (move \frames -> nth_frame (&frames) n)
+
+nth_frame : &[Frame] -> i64 -> Effect i64 String
+nth_frame frames n =
+  | (usize::try_from n).ok ().and_then (\i -> frames.get i) is Some f = succeed f.id
+  | _                                                                 = fail "no frame {n}: the stack has {frames.len ()}"
+
+-- `vars`: a frame's locals, opened `depth` levels deep.
+pub listed : Session -> i64 -> usize -> Effect String String
+listed s frame depth =
+  d = s.dap.clone ()
+  (frame_id s frame).flat_map (move \id -> opened d id depth)
+
+opened : Debugger -> i64 -> usize -> Effect String String
+opened d frame depth =
+  d2 = d.clone ()
+  ((locals (&d) frame).flat_map (move \vars -> expanded d2 (top_level vars) depth)).map (\rows -> render_vars (&rows))
+
+top_level : Vec Var -> Vec (usize, Var)
+top_level vars = (vars.into_iter ().map (\v -> (0, v))).collect ()
+
+-- One more level of children under every row at the deepest level, until
+-- `depth` levels are shown or MAX_VARS rows are.
+pub expanded : Debugger -> Vec (usize, Var) -> usize -> Effect (Vec (usize, Var)) String
+expanded d rows depth =
+  level = (rows.iter ().map (\r -> r.0)).max ().unwrap_or 0
+  | depth <= level + 1 || rows.len () >= MAX_VARS = succeed (capped rows)
+  | _ =
+    steps = (rows.iter ().map (\r -> row_with_children (d.clone ()) (r.clone ()) level)).collect () : Vec (Effect (Vec (usize, Var)) String)
+    d2 = d.clone ()
+    (all steps Concurrency::Sequential).flat_map (move \groups -> next_level d2 groups level depth)
+
+-- Goes on only while a level was added: leaves without children end it.
+next_level : Debugger -> Vec (Vec (usize, Var)) -> usize -> usize -> Effect (Vec (usize, Var)) String
+next_level d groups level depth =
+  rows = (groups.into_iter ().flatten ()).collect () : Vec (usize, Var)
+  | rows.iter ().any (\r -> r.0 > level) = expanded d rows depth
+  | _                                    = succeed (capped rows)
+
+row_with_children : Debugger -> (usize, Var) -> usize -> Effect (Vec (usize, Var)) String
+row_with_children d row level =
+  (at, var) = row
+  | at == level && var.children > 0 =
+    kept = (at, var.clone ())
+    (children (&d) var.children).map (move \kids -> with_kids kept kids)
+  | _ = succeed ([(at, var)].to_vec ())
+
+with_kids : (usize, Var) -> Vec Var -> Vec (usize, Var)
+with_kids row kids =
+  at = row.0
+  mut out = [row].to_vec ()
+  out.extend (kids.into_iter ().map (\k -> (at + 1, k)))
+  out
+
+capped : Vec (usize, Var) -> Vec (usize, Var)
+capped rows = (rows.into_iter ().take MAX_VARS).collect ()
+
+-- `eval`: an expression in a frame (0 by default) of the last stop.
+pub evaluated : Session -> String -> i64 -> Effect String String
+evaluated s expr frame =
+  d = s.dap.clone ()
+  (frame_id s frame).flat_map (move \id -> (request (&d) "evaluate" (eval_args (&expr) (Some id))).map (\b -> evaluation (&b)))
+
+pub evaluation : &Value -> String
+evaluation body =
+  value = crate::dap::clip ((body["result"].as_str ()).unwrap_or "") 2000
+  kind  = (body["type"].as_str ()).unwrap_or ""
+  | kind.is_empty () = value
+  | _                = "{value} ({kind})"
+
+-- `stop`: the debuggee terminated, the adapter ended.
+pub stopped : Session -> Effect String String
+stopped s =
+  d = s.dap.clone ()
+  id = s.id.clone ()
+  ending = ((request (&s.dap) "disconnect" (disconnect_args ())).map (\_ -> ())).catch (\_ -> succeed (()))
+  ending.flat_map (move \_ -> (d.inner.close ()).widen ().map (move \_ -> "session {id} stopped"))
+
+last_line : &str -> String
+last_line text = ((text.lines ().last ()).unwrap_or "").to_string ()

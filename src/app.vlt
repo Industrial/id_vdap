@@ -1,45 +1,173 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`: the command line, and the
+-- MCP server, which reads a line, answers it, and goes on until the wire
+-- closes, then stops every session it started. The tools' DAP conversations
+-- are in `session.vlt`; this file keeps the sessions and routes the calls.
 
-import id_effect::{Effect, Need, Never, need}
+import std::sync::{Arc, Mutex, PoisonError}
+import std::sync::atomic::{AtomicU64, Ordering}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import id_effect::{Concurrency, Effect, Need, Never, Schedule, all, fail, need, succeed}
+import serde_json::Value
+
+import crate::cli::{Command, USAGE, parse_args}
+import crate::mcp::{Incoming, incoming, tool_result}
+import crate::ports::{AppEnv, Exit, Launcher, Stderr, Stdout, Wire}
+import crate::session::{Session, Spec, WAIT_MS, evaluated, listed, resumed, set_break, stacked, started, step_command, stopped}
+import crate::tools::{int_arg, list_arg, text_arg, wait_ms}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
+-- The sessions, newest last, and the counter their ids come from.
+@derive Clone
+pub data Server
+  pub sessions (Arc (Mutex (Vec Session)))
+  pub next     (Arc AtomicU64)
+  pub cwd      String
 
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
+pub server_of : String -> Server
+server_of cwd = Server {
+  sessions = Arc::new $ Mutex::new $ Vec::new (),
+  next = Arc::new $ AtomicU64::new 1,
+  cwd,
 }
 
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vtemplate {VERSION}\n"
+-- The named session, or the newest.
+pub find : &Server -> &str -> Result Session String
+find srv id =
+  held = srv.sessions.lock ().unwrap_or_else PoisonError::into_inner
+  found =
+    | id.is_empty () = held.last ()
+    | _              = held.iter ().find (\s -> s.id == id)
+  | found is Some s = Ok s.clone ()
+  | held.is_empty () = Err "no session: launch or attach first".to_string ()
+  | _                = Err "no session {id}"
 
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vtemplate: {why}\n{USAGE}\n",
-    code = 2,
+keep : &Server -> Session -> ()
+keep srv s =
+  (srv.sessions.lock ().unwrap_or_else PoisonError::into_inner).push s
+  ()
+
+drop_session : &Server -> &str -> ()
+drop_session srv id =
+  (srv.sessions.lock ().unwrap_or_else PoisonError::into_inner).retain (\s -> s.id != id)
+  ()
+
+fresh_id : &Server -> String
+fresh_id srv = "s{srv.next.fetch_add 1 Ordering::SeqCst}"
+
+spec_of : &Server -> &Value -> u64 -> Spec
+spec_of srv args wait =
+  named = text_arg args "cwd"
+  cwd =
+    | named.is_empty () = srv.cwd.clone ()
+    | _                 = crate::session::absolute (&named) (&srv.cwd)
+  Spec {
+    program = crate::session::absolute (&text_arg args "program") (&cwd),
+    args = list_arg args "args",
+    cwd,
+    adapter = text_arg args "adapter",
+    breaks = list_arg args "breaks",
+    wait,
   }
+
+begun : Server -> Effect (Session, String) String -> Effect String String
+begun srv start = start.map (move \pair -> kept srv pair)
+
+kept : Server -> (Session, String) -> String
+kept srv pair =
+  (s, text) = pair
+  keep (&srv) s
+  text
+
+-- One tool call.
+pub call : Server -> Launcher -> String -> Value -> Effect String String
+call srv launcher name args =
+  wait = wait_ms (&args) 30
+  | name == "launch" && (text_arg (&args) "program").is_empty () = fail ("launch needs a program".to_string ())
+  | name == "launch" = begun (srv.clone ()) $ started launcher (fresh_id (&srv)) (spec_of (&srv) (&args) wait) None
+  | name == "attach" =
+    | int_arg (&args) "pid" 0 <= 0 = fail ("attach needs a pid".to_string ())
+    | _                            = begun (srv.clone ()) $ started launcher (fresh_id (&srv)) (spec_of (&srv) (&args) (wait_ms (&args) 2)) (Some $ int_arg (&args) "pid" 0)
+  | !crate::tools::NAMES.contains (&name.as_str ()) = fail "no tool named {name}"
+  | _ =
+    found = find (&srv) (&text_arg (&args) "session")
+    in_session srv found name args wait
+
+in_session : Server -> Result Session String -> String -> Value -> u64 -> Effect String String
+in_session srv found name args wait =
+  | found is Ok s  = on_session srv s (&name) (&args) wait
+  | found is Err e = fail e
+
+-- A tool on a session the call names (or the newest).
+on_session : Server -> Session -> &str -> &Value -> u64 -> Effect String String
+on_session srv s name args wait =
+  | name == "break" =
+    file = text_arg args "file"
+    line = int_arg args "line" 0
+    cond = text_arg args "condition"
+    | cond.is_empty () = set_break s "{file}:{line}"
+    | _                = set_break s "{file}:{line} if {cond}"
+  | name == "continue" = resumed s "continue" wait
+  | name == "pause"    = resumed s "pause" WAIT_MS
+  | name == "step"     =
+    | step_command (&text_arg args "how") is Ok command = resumed s (&command) wait
+    | step_command (&text_arg args "how") is Err why    = fail why
+  | name == "stack" = stacked s (int_arg args "depth" 20)
+  | name == "vars"  = listed s (int_arg args "frame" 0) ((usize::try_from (int_arg args "depth" 1)).unwrap_or 1)
+  | name == "eval"  =
+    expr = text_arg args "expr"
+    | expr.is_empty () = fail ("eval needs an expr".to_string ())
+    | _                = evaluated s expr (int_arg args "frame" 0)
+  | _ = ended srv s
+
+ended : Server -> Session -> Effect String String
+ended srv s =
+  drop_session (&srv) (&s.id)
+  stopped s
+
+-- One incoming line, answered (or not).
+pub handled : Server -> String -> Effect (Option String) Never AppEnv
+handled srv line =
+  | incoming (&line) is Incoming::Quiet       = succeed None
+  | incoming (&line) is Incoming::Answer said = succeed (Some said)
+  | incoming (&line) is Incoming::Call id name args =
+    l : Need Launcher = need ()
+    l.flat_map (move \launcher -> (answer_of srv (launcher.as_ref ().clone ()) id name args).any_env ())
+
+answer_of : Server -> Launcher -> Value -> String -> Value -> Effect (Option String) Never
+answer_of srv launcher id name args =
+  id2 = id.clone ()
+  ok = (call srv launcher name args).map (move \text -> Some $ tool_result id (&text) false)
+  ok.catch (move \why -> succeed (Some $ tool_result id2 (&why) true))
+
+-- One step of the server: a line read, answered; false once the wire is closed.
+step : Server -> Effect bool Never AppEnv
+step srv =
+  w : Need Wire = need ()
+  w.flat_map (move \wire -> (wire.inner.next ()).any_env ().flat_map (move \line -> after_read srv (wire.as_ref ().clone ()) line))
+
+after_read : Server -> Wire -> Option String -> Effect bool Never AppEnv
+after_read srv wire line =
+  | line is Some text = (handled srv text).flat_map (move \said -> sent wire said)
+  | _                 = succeed false
+
+sent : Wire -> Option String -> Effect bool Never AppEnv
+sent wire said =
+  | said is Some text = (wire.inner.send text).any_env ().map (\_ -> true)
+  | _                 = succeed true
+
+-- The server: `step` while the wire is open, then every session stopped.
+pub serve : Server -> Effect () Never AppEnv
+serve srv =
+  again = srv.clone ()
+  steps = Effect::repeat (move \-> step (again.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
+  steps.flat_map (move \_ -> closed_all srv)
+
+closed_all : Server -> Effect () Never AppEnv
+closed_all srv =
+  open = std::mem::take (&mut *(srv.sessions.lock ().unwrap_or_else PoisonError::into_inner))
+  ends = (open.into_iter ().map (\s -> ((stopped s).map (\_ -> ())).catch (\_ -> succeed (())))).collect () : Vec (Effect () Never)
+  (all ends Concurrency::Sequential).any_env ().map (\_ -> ())
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,107 +184,147 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
--- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
-
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+-- The command line: the server, or help, version, a usage error.
+pub program : Vec String -> String -> Effect () Never AppEnv
+program args cwd =
+  | parse_args (&args) is Ok (Command::Serve)   = (serve $ server_of cwd).flat_map (\_ -> exit_with 0)
+  | parse_args (&args) is Ok (Command::Help)    = (say "{USAGE}\n").flat_map (\_ -> exit_with 0)
+  | parse_args (&args) is Ok (Command::Version) = (say "vdap {VERSION}\n").flat_map (\_ -> exit_with 0)
+  | parse_args (&args) is Err why             = (warn "vdap: {why}\n{USAGE}\n").flat_map (\_ -> exit_with 2)
 
 @cfg test
-import std::sync::{Arc, Mutex, PoisonError}
+import serde_json::json
 
 @cfg test
-import id_effect::{Layer, run_test, sync}
+import crate::fake::{called, launcher_of, ran, script, text_of}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+initialize : Value
+initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
 
 @cfg test
-data Recorder
-  text (Arc (Mutex String))
+texts : &crate::fake::Ran -> Vec (String, bool)
+texts r = ((r.lines.iter ().skip 1).map text_of).collect ()
 
-@cfg test
-instance Printer Recorder
-  print : &Self -> String -> Effect () Never
-  print it text =
-    kept = Arc::clone $ &it.text
-    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+test "a whole session: launch to a breakpoint, look around, step, run to the end"
+  s = script "" false
+  l = launcher_of (Arc::clone $ &s) true
+  lines = [
+    initialize (),
+    called 1 "launch" (json!({"program": "target/debug/app", "breaks": ["src/main.rs:4", "src/main.rs:9 if a > 1", "src/main.rs:99"]})),
+    called 2 "eval" (json!({"expr": "a + 3"})),
+    called 3 "vars" (json!({"depth": 2})),
+    called 4 "stack" (json!({"depth": 3})),
+    called 5 "step" (json!({})),
+    called 6 "step" (json!({"how": "in"})),
+    called 7 "step" (json!({"how": "out"})),
+    called 8 "break" (json!({"file": "src/main.rs", "line": 9})),
+    called 9 "pause" (json!({})),
+    called 10 "continue" (json!({})),
+    called 11 "continue" (json!({"wait": 1})),
+    called 12 "stop" (json!({}))
+  ].to_vec ()
+  r = ran (&[]) lines (l.clone ())
+  t = texts (&r)
+  assert_eq! \-> r.code \-> 0
+  assert_eq! \-> r.lines[0]["result"]["serverInfo"]["name"] \-> "vdap"
+  launched = "session s1 (lldb-dap, scope MemoryMax=4G)\nbreak src/main.rs:4\nbreak src/main.rs:9 if a > 1 (pending: no code here)\nbreak src/main.rs:99 (pending: not yet resolved)\nstopped (breakpoint 1.1) at src/main.rs:4 in add, thread 1\n#0 add at src/main.rs:4\n#1 main at src/main.rs:9\n#2 (runtime)\nlocals:\n  a: i64 = 2\n  p: Point = Point {{…}}\noutput: hello"
+  assert_eq! \-> t[0] \-> (launched.to_string (), false)
+  assert_eq! \-> t[1] \-> ("5 (i64)".to_string (), false)
+  assert_eq! \-> t[2].0 \-> "a: i64 = 2\np: Point = Point {{…}}\n  x: i64 = 1"
+  assert_eq! \-> t[3].0 \-> "#0 add at src/main.rs:4\n#1 main at src/main.rs:9\n#2 (runtime)"
+  assert! \-> t[4].0.starts_with "stopped (step) at src/main.rs:4 in add, thread 1\n#0 add" \-> "{t[4].0}"
+  assert_eq! \-> t[7].0 \-> "break src/main.rs:9"
+  assert! \-> t[8].0.starts_with "stopped (step)" \-> "{t[8].0}"
+  assert_eq! \-> t[9].0 \-> "exited with code 0"
+  assert! \-> t[10].0.starts_with "running: no stop within 1s" \-> "{t[10].0}"
+  assert_eq! \-> t[11].0 \-> "session s1 stopped"
+  sent = (s.sent.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  assert_eq! \-> sent[0..3].to_vec () \-> ["initialize".to_string (), "launch".to_string (), "setBreakpoints".to_string ()].to_vec ()
+  assert! \-> sent.contains (&"stepIn".to_string ()) && sent.contains (&"stepOut".to_string ()) && sent.contains (&"next".to_string ())
+  assert_eq! \-> sent.last () \-> Some (&"disconnect".to_string ())
+  assert! \-> s.closed.load Ordering::SeqCst
+  started = (l.started.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  assert_eq! \-> started[0][0] \-> "systemd-run"
 
-@cfg test
-data StatusRecorder
-  code (Arc (Mutex (Option u8)))
+test "attach, the Voltaic adapter without a scope, and sessions by id; the wire closing stops them"
+  s = script "" true
+  l = launcher_of (Arc::clone $ &s) false
+  lines = [
+    called 1 "attach" (json!({"pid": 42, "adapter": "voltaic"})),
+    called 2 "launch" (json!({"program": "/bin/app", "cwd": "sub", "breaks": ["a.vlt:3"]})),
+    called 3 "stack" (json!({"session": "s1"})),
+    called 4 "stack" (json!({"session": "s9"}))
+  ].to_vec ()
+  r = ran (&["mcp"]) lines (l.clone ())
+  t = ((r.lines.iter ()).map text_of).collect () : Vec (String, bool)
+  assert! \-> t[0].0.starts_with "session s1 (voltaic dap, no user scope here: not memory-capped)\nrunning: no stop within 2s" \-> "{t[0].0}"
+  assert! \-> t[1].0.starts_with "session s2 (voltaic dap" \-> "{t[1].0}"
+  assert! \-> t[1].0.contains "break a.vlt:3" \-> "{t[1].0}"
+  assert! \-> !t[2].1
+  assert_eq! \-> t[3] \-> ("no session s9".to_string (), true)
+  started = (l.started.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  assert_eq! \-> started[0] \-> ["voltaic".to_string (), "dap".to_string ()].to_vec ()
+  sent = (s.sent.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  assert! \-> sent.contains (&"attach".to_string ())
+  assert_eq! \-> (sent.iter ().filter (\c -> c.as_str () == "disconnect")).count () \-> 2
 
-@cfg test
-instance Exiting StatusRecorder
-  exit : &Self -> u8 -> Effect () Never
-  exit it code =
-    kept = Arc::clone $ &it.code
-    sync $ move \-> store (&kept) code
+test "what is refused: no session, missing arguments, bad values, unknown tools"
+  s = script "" false
+  l = launcher_of (Arc::clone $ &s) true
+  lines = [
+    called 1 "stack" (json!({})),
+    called 2 "launch" (json!({})),
+    called 3 "attach" (json!({"pid": 0})),
+    called 4 "launch" (json!({"program": "/p", "adapter": "gdb"})),
+    called 5 "launch" (json!({"program": "/p", "adapter": "/opt/missing-dap"})),
+    called 6 "launch" (json!({"program": "/p", "breaks": ["nowhere"]})),
+    called 7 "frobnicate" (json!({})),
+    called 8 "launch" (json!({"program": "/p"})),
+    called 9 "step" (json!({"how": "sideways"})),
+    called 10 "eval" (json!({})),
+    called 11 "vars" (json!({"frame": 7})),
+    called 12 "break" (json!({"file": "a.rs"}))
+  ].to_vec ()
+  r = ran (&[]) lines l
+  t = ((r.lines.iter ()).map text_of).collect () : Vec (String, bool)
+  assert! \-> t.iter ().enumerate ().all (\(i, x) -> x.1 == (i != 7)) \-> "{t:?}"
+  assert_eq! \-> t[0].0 \-> "no session: launch or attach first"
+  assert_eq! \-> t[1].0 \-> "launch needs a program"
+  assert_eq! \-> t[2].0 \-> "attach needs a pid"
+  assert! \-> t[3].0.starts_with "no adapter named gdb"
+  assert! \-> t[4].0.starts_with "cannot start"
+  assert! \-> t[5].0.starts_with "a breakpoint is FILE:LINE"
+  assert_eq! \-> t[6].0 \-> "no tool named frobnicate"
+  assert! \-> t[7].0.contains "stopped (entry)" || t[7].0.contains "stopped (" \-> "{t[7].0}"
+  assert_eq! \-> t[8].0 \-> "step is over, in or out, not sideways"
+  assert_eq! \-> t[9].0 \-> "eval needs an expr"
+  assert_eq! \-> t[10].0 \-> "no frame 7: the stack has 3"
+  assert! \-> t[11].0.starts_with "a breakpoint is FILE:LINE"
 
-@cfg test
-store : &Mutex (Option u8) -> u8 -> ()
-store cell code =
-  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
-  *held := Some code
-  ()
+test "an adapter that refuses the launch is closed"
+  s = script "launch" false
+  r = ran (&[]) ([called 1 "launch" (json!({"program": "/p"}))].to_vec ()) (launcher_of (Arc::clone $ &s) true)
+  assert_eq! \-> text_of (&r.lines[0]) \-> ("launch: refused".to_string (), true)
+  assert! \-> s.closed.load Ordering::SeqCst
 
--- What a run printed and the status it set.
-@derive Debug Clone PartialEq Eq
-@cfg test
-data Ran
-  out  String
-  err  String
-  code (Option u8)
+test "an adapter that refuses the attach, or never says initialized, is closed"
+  s = script "attach" false
+  r = ran (&[]) ([called 1 "attach" (json!({"pid": 3}))].to_vec ()) (launcher_of (Arc::clone $ &s) true)
+  assert_eq! \-> text_of (&r.lines[0]) \-> ("attach: refused".to_string (), true)
+  assert! \-> s.closed.load Ordering::SeqCst
+  q = script "initialized" false
+  r2 = ran (&[]) ([called 1 "attach" (json!({"pid": 3}))].to_vec ()) (launcher_of (Arc::clone $ &q) true)
+  assert_eq! \-> text_of (&r2.lines[0]) \-> ("the adapter never sent `initialized`".to_string (), true)
+  assert! \-> q.closed.load Ordering::SeqCst
 
-@cfg test
-ran : &[&str] -> Ran
-ran args =
-  out  = Arc::new $ Mutex::new $ String::new ()
-  err  = Arc::new $ Mutex::new $ String::new ()
-  code = Arc::new $ Mutex::new None
-  printed = Stdout {
-    inner = Arc::new (Recorder {
-      text = Arc::clone $ &out,
-    }),
-  }
-  warned = Stderr {
-    inner = Arc::new (Recorder {
-      text = Arc::clone $ &err,
-    }),
-  }
-  status = Exit {
-    inner = Arc::new (StatusRecorder {
-      code = Arc::clone $ &code,
-    }),
-  }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
-  Ran {
-    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
-  }
-
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
-
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vtemplate" \-> "{help.out}"
-  assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vtemplate {VERSION}\n"
-
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
-  assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vtemplate: no option named --loud\nusage:" \-> "{r.err}"
-  assert_eq! \-> r.code \-> Some 2
+test "help, version, a bad command line"
+  l = launcher_of (script "" false) true
+  help = ran (&["--help"]) (Vec::new ()) (l.clone ())
+  assert! \-> help.out.starts_with "usage: vdap" \-> "{help.out}"
+  assert_eq! \-> help.code \-> 0
+  version = ran (&["--version"]) (Vec::new ()) (l.clone ())
+  assert_eq! \-> version.out \-> format! \-> "vdap {VERSION}\n"
+  bad = ran (&["--loud"]) (Vec::new ()) l
+  assert! \-> bad.err.starts_with "vdap: no command named --loud\nusage:" \-> "{bad.err}"
+  assert_eq! \-> bad.code \-> 2
