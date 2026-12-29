@@ -1,0 +1,106 @@
+-- The MCP wire over stdio, pure: JSON-RPC 2.0, one message per line. A line
+-- is answered at once (initialize, ping, tools/list, errors), not at all
+-- (notifications), or is a tool call for the program to run. Tool results are
+-- plain text content.
+
+import serde_json::{Value, json}
+
+-- The protocol version answered when the client does not name one.
+pub const PROTOCOL : &str = "2025-06-18"
+
+-- A request line longer than this is refused unread.
+pub const MAX_MESSAGE_BYTES : usize = 1048576
+
+pub const INSTRUCTIONS : &str = "vdap is a debugger over the Debug Adapter Protocol: lldb-dap for Rust and C, `voltaic dap` for Voltaic (.vlt lines). launch (or attach) starts a session; with breaks it runs to the first, without it stops at entry. Every stop answers the reason, file:line, the top 3 frames and frame 0's locals. Then break, continue, step (over|in|out), pause, stack, vars, eval, and stop to end it. Tools act on the latest session unless `session` names one. The debuggee runs in a memory-capped user scope (MemoryMax=4G)."
+
+-- What one incoming line asks of the program.
+@derive Debug Clone PartialEq
+pub data Incoming
+  = Quiet
+  | Answer String
+  | Call Value String Value
+
+pub reply : Value -> Value -> String
+reply id result = (json!({"jsonrpc": "2.0", "id": id, "result": result})).to_string ()
+
+pub failure : Value -> i64 -> &str -> String
+failure id code message = (json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).to_string ()
+
+-- A tool's text as the call's result.
+pub tool_result : Value -> &str -> bool -> String
+tool_result id text error = reply id $ json!({"content": [{"type": "text", "text": text}], "isError": error})
+
+initialized : &Value -> Value
+initialized params =
+  version = ((params["protocolVersion"].as_str ()).unwrap_or PROTOCOL).to_string ()
+  json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": false}}, "serverInfo": {"name": "vdap", "version": env!("CARGO_PKG_VERSION")}, "instructions": INSTRUCTIONS})
+
+answered : Value -> &str -> &Value -> Incoming
+answered id method params =
+  | method == "initialize" = Incoming::Answer $ reply id $ initialized params
+  | method == "ping"       = Incoming::Answer $ reply id $ json!({})
+  | method == "tools/list" = Incoming::Answer $ reply id $ json!({"tools": crate::tools::definitions ()})
+  | method == "tools/call" =
+    | params["name"].as_str () is Some name =
+      args =
+        | params["arguments"].is_object () = params["arguments"].clone ()
+        | _                                = json!({})
+      Incoming::Call id (name.to_string ()) args
+    | _                                     = Incoming::Answer $ failure id (-32602) "tools/call needs a name"
+  | _                      = Incoming::Answer $ failure id (-32601) (&"method not found: {method}")
+
+-- One incoming line.
+pub incoming : &str -> Incoming
+incoming line =
+  text = line.trim ()
+  | text.is_empty ()                = Incoming::Quiet
+  | text.len () > MAX_MESSAGE_BYTES = Incoming::Answer $ failure Value::Null (-32600) "message too large"
+  | _                               =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e  = Incoming::Answer $ failure Value::Null (-32700) (&"parse error: {e}")
+    | parsed is Ok msg =
+      method = ((msg["method"].as_str ()).unwrap_or "").to_string ()
+      | msg.get "id" is Some id && !method.is_empty () = answered (id.clone ()) (&method) (&msg["params"])
+      | _                                             = Incoming::Quiet
+
+@cfg test
+parsed : &Incoming -> Value
+parsed i =
+  | i is Incoming::Answer line = (serde_json::from_str (&line)).unwrap_or Value::Null
+  | _                          = Value::Null
+
+@cfg test
+sent : Value -> Incoming
+sent v = incoming (&v.to_string ())
+
+test "initialize echoes the protocol and offers tools; notifications are quiet"
+  v = parsed (&sent (json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})))
+  assert_eq! \-> v["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> v["result"]["serverInfo"]["name"] \-> "vdap"
+  d = parsed (&sent (json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})))
+  assert_eq! \-> d["result"]["protocolVersion"] \-> PROTOCOL
+  assert_eq! \-> sent (json!({"jsonrpc": "2.0", "method": "notifications/initialized"})) \-> Incoming::Quiet
+  assert_eq! \-> incoming "  " \-> Incoming::Quiet
+  pong = parsed (&sent (json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})))
+  assert_eq! \-> pong["result"] \-> json!({})
+
+test "tools/list, and a call handed to the program"
+  v = parsed (&sent (json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})))
+  assert_eq! \-> v["result"]["tools"].as_array ().map (\t -> t.len ()) \-> Some 10
+  call = sent (json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "stack", "arguments": {"depth": 2}}}))
+  assert_eq! \-> call \-> Incoming::Call (json!(4)) ("stack".to_string ()) (json!({"depth": 2}))
+  bare = sent (json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "stop"}}))
+  assert_eq! \-> bare \-> Incoming::Call (json!(5)) ("stop".to_string ()) (json!({}))
+  said = (serde_json::from_str (&tool_result (json!(4)) "hi" true)).unwrap_or Value::Null : Value
+  assert_eq! \-> said["result"]["isError"] \-> true
+
+test "bad input: parse error, unknown method, call without a name, too large"
+  e1 = parsed (&incoming "nope")
+  assert_eq! \-> e1["error"]["code"] \-> -32700
+  e2 = parsed (&sent (json!({"jsonrpc": "2.0", "id": 6, "method": "resources/list"})))
+  assert_eq! \-> e2["error"]["code"] \-> -32601
+  e3 = parsed (&sent (json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}})))
+  assert_eq! \-> e3["error"]["code"] \-> -32602
+  big = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  e4 = parsed (&incoming (&big))
+  assert_eq! \-> e4["error"]["code"] \-> -32600

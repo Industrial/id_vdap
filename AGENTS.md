@@ -1,7 +1,7 @@
 # Agent instructions
 
-id_vtemplate is one small tool in its own repository: a crate (`id_vtemplate`,
-binary `vtemplate`) and a flake (package, overlay, checks). It is part of a set of
+id_vdap is one small tool in its own repository: a crate (`id_vdap`,
+binary `vdap`) and a flake (package, overlay, checks). It is part of a set of
 `id_v*` tools kept on each other's latest releases by
 [equilibrium](https://github.com/Industrial/equilibrium).
 
@@ -10,11 +10,15 @@ binary `vtemplate`) and a flake (package, overlay, checks). It is part of a set 
 | Path | What |
 |------|------|
 | `src/cli.vlt` | Pure: the command line |
+| `src/wire.vlt`, `src/dap.vlt` | Pure: DAP framing; adapter choice, request arguments, reading answers, the compact text |
+| `src/mcp.vlt`, `src/tools.vlt` | Pure: the MCP wire; the tools and their arguments |
+| `src/session.vlt` | One debug session over the `Dap` capability: each tool's DAP conversation |
+| `src/fake.vlt` | Test-only: a scripted adapter, launcher, wire and printers |
 | `src/ports.vlt` | The capabilities: every way the program touches the world |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
-| `tests/vlt` | Tests of the binary itself |
+| `tests/vlt` | Tests of the binary itself, with real sessions on `tests/fixtures` (skipped without lldb-dap) |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
@@ -61,4 +65,4 @@ A tag `vX.Y.Z` is a release. `publish.yml` checks the tag against Cargo.toml's
 version, creates the GitHub Release, attaches the binary, .crate, SBOM and build
 provenance, and publishes to crates.io (`CARGO_REGISTRY_TOKEN` for the first
 publish, Trusted Publishing after). Tags are not signed. Flake consumers pin the
-tag (`github:Industrial/id_vtemplate/vX.Y.Z`), and equilibrium moves that pin.
+tag (`github:Industrial/id_vdap/vX.Y.Z`), and equilibrium moves that pin.

@@ -1,0 +1,447 @@
+-- The debugger's decisions, pure: which adapter, the command that starts it,
+-- the arguments of each DAP request, what an answer means, and how it is told
+-- to an agent (short lines, clipped values, paths relative to the work dir).
+
+import serde_json::{Value, json}
+
+-- An adapter: lldb-dap for native code, `voltaic dap` (lldb-dap behind a
+-- proxy that maps lines to .vlt) for Voltaic, or a program named outright.
+@derive Debug Clone PartialEq Eq
+pub data Adapter
+  = Lldb
+  | Voltaic
+  | Named String
+
+-- One breakpoint: a line, and the condition it stops under.
+@derive Debug Clone PartialEq Eq
+pub data Bp
+  pub line      i64
+  pub condition (Option String)
+
+@derive Debug Clone PartialEq Eq
+pub data Frame
+  pub id   i64
+  pub name String
+  pub file String
+  pub line i64
+
+@derive Debug Clone PartialEq Eq
+pub data Var
+  pub name     String
+  pub value    String
+  pub kind     String
+  pub children i64
+
+-- What a stop, exit or end event says.
+@derive Debug Clone PartialEq Eq
+pub data Stop
+  = Stopped String i64 String
+  | Exited i64
+  | Ended
+
+-- A value longer than this is cut, with an ellipsis.
+pub const CLIP : usize = 120
+
+-- How many frames a stop shows.
+pub const TOP_FRAMES : i64 = 3
+
+-- The memory cap of the debuggee's scope.
+pub const MEMORY_MAX : &str = "MemoryMax=4G"
+
+is_voltaic : &str -> bool
+is_voltaic file = file.ends_with ".vlt" || file.ends_with ".vlt.md"
+
+-- The adapter: the one asked for, else Voltaic's when a breakpoint is in a
+-- .vlt file, else lldb-dap.
+pub adapter_for : &str -> &[String] -> Result Adapter String
+adapter_for asked files =
+  | asked.is_empty () || asked == "auto" =
+    | files.iter ().any (\f -> is_voltaic f) = Ok Adapter::Voltaic
+    | _                                      = Ok Adapter::Lldb
+  | asked == "lldb" || asked == "lldb-dap" = Ok Adapter::Lldb
+  | asked == "voltaic"                     = Ok Adapter::Voltaic
+  | asked.contains '/'                     = Ok (Adapter::Named (asked.to_string ()))
+  | _                                      = Err "no adapter named {asked}: lldb, voltaic, or a path to a DAP adapter"
+
+pub adapter_name : &Adapter -> String
+adapter_name a =
+  | a is Adapter::Lldb    = "lldb-dap".to_string ()
+  | a is Adapter::Voltaic = "voltaic dap".to_string ()
+  | a is Adapter::Named n = n.clone ()
+
+-- The adapter's command line, inside a memory-capped user scope when there is
+-- one: the debuggee is the adapter's child, so it runs in the same scope.
+pub command_of : &Adapter -> bool -> Vec String
+command_of a scoped =
+  base =
+    | a is Adapter::Lldb    = ["lldb-dap".to_string ()].to_vec ()
+    | a is Adapter::Voltaic = ["voltaic".to_string (), "dap".to_string ()].to_vec ()
+    | a is Adapter::Named n = [n.clone ()].to_vec ()
+  | scoped = ((["systemd-run", "--user", "--scope", "-q", "-p", MEMORY_MAX, "--"].iter ().map (\s -> s.to_string ())).chain base).collect ()
+  | _      = base
+
+-- `FILE:LINE` or `FILE:LINE if CONDITION`.
+pub parse_break : &str -> Result (String, Bp) String
+parse_break spec =
+  (place, condition) =
+    | spec.split_once " if " is Some (p, c) = (p.trim (), Some (c.trim ().to_string ()))
+    | _                                     = (spec.trim (), None)
+  bad = "a breakpoint is FILE:LINE or FILE:LINE if CONDITION, not {spec}"
+  Some (file, line) = place.rsplit_once ':' else return Err bad
+  | line.parse () is Ok n && n > 0 && !file.is_empty () = Ok (file.to_string (), Bp {
+    line = n,
+    condition,
+  })
+  | _                                                   = Err bad
+
+pub initialize_args : Value
+initialize_args = json!({"clientID": "vdap", "clientName": "vdap", "adapterID": "lldb-dap", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path", "supportsVariableType": true})
+
+pub launch_args : &str -> &[String] -> &str -> bool -> Value
+launch_args program args cwd entry = json!({"program": program, "args": args, "cwd": cwd, "stopOnEntry": entry})
+
+pub attach_args : i64 -> Value
+attach_args pid = json!({"pid": pid})
+
+bp_json : &Bp -> Value
+bp_json b =
+  | &b.condition is Some c = json!({"line": b.line, "condition": c})
+  | _                     = json!({"line": b.line})
+
+pub breakpoints_args : &str -> &[Bp] -> Value
+breakpoints_args file bps =
+  each = (bps.iter ().map bp_json).collect () : Vec Value
+  json!({"source": {"path": file}, "breakpoints": each})
+
+pub thread_args : i64 -> Value
+thread_args thread = json!({"threadId": thread})
+
+pub stack_args : i64 -> i64 -> Value
+stack_args thread levels = json!({"threadId": thread, "startFrame": 0, "levels": levels})
+
+pub frame_args : i64 -> Value
+frame_args frame = json!({"frameId": frame})
+
+pub vars_args : i64 -> Value
+vars_args reference = json!({"variablesReference": reference})
+
+pub eval_args : &str -> Option i64 -> Value
+eval_args expr frame =
+  | frame is Some f = json!({"expression": expr, "frameId": f, "context": "watch"})
+  | _               = json!({"expression": expr, "context": "watch"})
+
+pub disconnect_args : Value
+disconnect_args = json!({"terminateDebuggee": true})
+
+text_at : &Value -> &str -> String
+text_at v key = ((v[key].as_str ()).unwrap_or "").to_string ()
+
+int_at : &Value -> &str -> i64
+int_at v key = (v[key].as_i64 ()).unwrap_or 0
+
+frame_of : &Value -> Frame
+frame_of f = Frame {
+  id = int_at f "id",
+  name = text_at f "name",
+  file = text_at (&f["source"]) "path",
+  line = int_at f "line",
+}
+
+-- A stackTrace answer's frames.
+pub frames_of : &Value -> Vec Frame
+frames_of body =
+  | body["stackFrames"].as_array () is Some all = (all.iter ().map frame_of).collect ()
+  | _                                           = Vec::new ()
+
+var_of : &Value -> Var
+var_of v = Var {
+  name = text_at v "name",
+  value = text_at v "value",
+  kind = text_at v "type",
+  children = int_at v "variablesReference",
+}
+
+-- A variables answer's variables.
+pub vars_of : &Value -> Vec Var
+vars_of body =
+  | body["variables"].as_array () is Some all = (all.iter ().map var_of).collect ()
+  | _                                         = Vec::new ()
+
+-- The scope that holds a frame's locals: the one named Locals, else the first.
+pub locals_of : &Value -> Option i64
+locals_of body =
+  scopes = (body["scopes"].as_array ())?
+  named  = scopes.iter ().find (\s -> s["name"] == "Locals")
+  chosen = (named.or (scopes.first ()))?
+  Some $ int_at chosen "variablesReference"
+
+-- A stopped, exited or terminated event.
+pub stop_of : &Value -> Stop
+stop_of event =
+  body = &event["body"]
+  name = text_at event "event"
+  | name == "stopped" = Stop::Stopped (text_at body "reason") (int_at body "threadId") (text_at body "description")
+  | name == "exited"  = Stop::Exited $ int_at body "exitCode"
+  | _                 = Stop::Ended
+
+-- An output event's text, if it is the program's (not the adapter's console).
+pub output_of : &Value -> Option String
+output_of event =
+  category = text_at (&event["body"]) "category"
+  | text_at event "event" == "output" && category != "console" && category != "telemetry" = Some $ text_at (&event["body"]) "output"
+  | _                                                                                       = None
+
+-- A response's failure, said as the adapter said it.
+pub failure_of : &Value -> Option String
+failure_of response =
+  | response["success"].as_bool () == Some true = None
+  | _                                           =
+    detail = text_at (&response["body"]["error"]) "format"
+    message = text_at response "message"
+    command = text_at response "command"
+    | !detail.is_empty () = Some "{command}: {detail}"
+    | !message.is_empty () = Some "{command}: {message}"
+    | _                    = Some "{command} failed"
+
+-- One line, at most `max` characters.
+pub clip : &str -> usize -> String
+clip text max =
+  flat = (text.replace "\n" "\\n").replace "\r" ""
+  | flat.chars ().count () <= max = flat
+  | _                             =
+    cut = (flat.chars ().take max).collect () : String
+    "{cut}…"
+
+-- A path below the work dir, said relative to it.
+pub relative : &str -> &str -> String
+relative path cwd =
+  prefix = "{cwd.trim_end_matches '/'}/"
+  | !cwd.is_empty () && path.starts_with (&prefix) = path[prefix.len ()..path.len ()].to_string ()
+  | _                                              = path.to_string ()
+
+-- A toolchain or store path, shortened: `/rustc/HASH/library/x` is `rust:x`,
+-- `/nix/store/HASH-name/x` is `name/x`.
+pub short_path : &str -> String
+short_path path =
+  | path.starts_with "/rustc/" && path.contains "/library/" =
+    rest = (path.split_once "/library/").map_or "" (\p -> p.1)
+    "rust:{rest}"
+  | path.starts_with "/nix/store/" =
+    rest = &path["/nix/store/".len ()..path.len ()]
+    (rest.split_once '-').map_or (path.to_string ()) (\p -> p.1.to_string ())
+  | _ = path.to_string ()
+
+pub place_of : &Frame -> &str -> String
+place_of f cwd =
+  | f.file.is_empty () = "(no source)".to_string ()
+  | _                  = "{short_path (&relative (&f.file) cwd)}:{f.line}"
+
+-- A frame in the toolchain's library, the store, or without source.
+pub is_runtime : &Frame -> bool
+is_runtime f = f.file.is_empty () || f.file.starts_with "/rustc/" || f.file.starts_with "/nix/store/" || f.file.contains '`'
+
+frame_line : usize -> &Frame -> &str -> String
+frame_line i f cwd = "#{i} {clip (&f.name) 80} at {place_of f cwd}"
+
+-- A run of runtime frames, as one line.
+runtime_run : Option usize -> usize -> Option String
+runtime_run start end =
+  | start is Some a && end - a == 1 = Some "#{a} (runtime)"
+  | start is Some a                 = Some "#{a}-#{end - 1} (runtime: {end - a} frames)"
+  | _                               = None
+
+-- Frames, one a line: `#N name at file:line`. Runs of runtime frames after
+-- frame 0 are folded into one line.
+pub render_frames : &[Frame] -> &str -> String
+render_frames frames cwd =
+  mut lines : Vec String = Vec::new ()
+  mut start : Option usize = None
+  mut each = frames.iter ().enumerate ()
+  loop
+    Some (i, f) = each.next () else break
+    | i > 0 && is_runtime f =
+      | start.is_none () = start := Some i
+    | _ =
+      | runtime_run start i is Some run = lines.push run
+
+      start := None
+      lines.push (frame_line i f cwd)
+  | runtime_run start (frames.len ()) is Some run = lines.push run
+
+  lines.join "\n"
+
+pub render_var : &Var -> usize -> String
+render_var v depth =
+  pad = "  ".repeat depth
+  more =
+    | v.children > 0 = " {{…}}"
+    | _              = ""
+  | v.kind.is_empty () = "{pad}{v.name} = {clip (&v.value) CLIP}{more}"
+  | _                  = "{pad}{v.name}: {v.kind} = {clip (&v.value) CLIP}{more}"
+
+-- Variables with their depth, one a line, indented by depth.
+pub render_vars : &[(usize, Var)] -> String
+render_vars vars =
+  | vars.is_empty () = "(none)".to_string ()
+  | _                =
+    lines = (vars.iter ().map (\(d, v) -> render_var v (*d))).collect () : Vec String
+    lines.join "\n"
+
+-- What a stop reports: why and where, the top frames, frame 0's locals, and
+-- what the program wrote since the last report.
+pub render_stop : &Stop -> &[Frame] -> &[Var] -> &str -> &str -> String
+render_stop stop frames locals output cwd =
+  head =
+    | stop is Stop::Exited code = "exited with code {code}"
+    | stop is Stop::Ended       = "terminated".to_string ()
+    | stop is Stop::Stopped reason thread description =
+      at =
+        | frames.first () is Some f = " at {place_of f cwd} in {clip (&f.name) 80}"
+        | _                         = String::new ()
+      why =
+        | description.is_empty ()              = reason.clone ()
+        | description.starts_with (reason.as_str ()) = clip description 80
+        | _                                    = "{reason}: {clip description 80}"
+      "stopped ({why}){at}, thread {thread}"
+  mut parts = [head].to_vec ()
+  | !frames.is_empty () = parts.push (render_frames frames cwd)
+
+  | matches!(stop, Stop::Stopped(..)) =
+    shown = (locals.iter ().map (\v -> (1, v.clone ()))).collect () : Vec (usize, Var)
+    parts.push "locals:\n{render_vars (&shown)}"
+
+  | !output.is_empty () = parts.push "output: {clip (output.trim_end ()) 400}"
+  parts.join "\n"
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "the adapter: asked, or by the breakpoints' files"
+  assert_eq! \-> adapter_for "" (&strings (&["src/main.rs"])) \-> Ok Adapter::Lldb
+  assert_eq! \-> adapter_for "auto" (&strings (&["src/app.vlt"])) \-> Ok Adapter::Voltaic
+  assert_eq! \-> adapter_for "lldb" (&[]) \-> Ok Adapter::Lldb
+  assert_eq! \-> adapter_for "voltaic" (&[]) \-> Ok Adapter::Voltaic
+  assert_eq! \-> adapter_for "/bin/dap" (&[]) \-> Ok (Adapter::Named ("/bin/dap".to_string ()))
+  assert! \-> (adapter_for "gdb" (&[])).is_err ()
+  assert_eq! \-> adapter_name (&Adapter::Voltaic) \-> "voltaic dap"
+  assert_eq! \-> adapter_name (&Adapter::Lldb) \-> "lldb-dap"
+  assert_eq! \-> adapter_name (&Adapter::Named ("x".to_string ())) \-> "x"
+
+test "the command: capped in a user scope, or bare"
+  assert_eq! \-> command_of (&Adapter::Voltaic) false \-> strings (&["voltaic", "dap"])
+  assert_eq! \-> command_of (&Adapter::Named ("/a".to_string ())) false \-> strings (&["/a"])
+  assert_eq! \-> command_of (&Adapter::Lldb) true \-> strings (&["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=4G", "--", "lldb-dap"])
+
+test "breakpoints: a line, a condition, and what is refused"
+  plain = Bp {
+    line = 12,
+    condition = None,
+  }
+  assert_eq! \-> parse_break "src/main.rs:12" \-> Ok (("src/main.rs".to_string (), plain))
+  when = Bp {
+    line = 3,
+    condition = Some ("i == 2".to_string ()),
+  }
+  assert_eq! \-> parse_break "a.vlt:3 if i == 2" \-> Ok (("a.vlt".to_string (), when.clone ()))
+  assert! \-> (parse_break "a.rs").is_err ()
+  assert! \-> (parse_break "a.rs:x").is_err ()
+  assert! \-> (parse_break ":4").is_err ()
+  args = breakpoints_args "/w/a.vlt" (&[when])
+  assert_eq! \-> args["breakpoints"][0]["condition"] \-> "i == 2"
+  assert_eq! \-> args["source"]["path"] \-> "/w/a.vlt"
+
+test "request arguments"
+  assert_eq! \-> launch_args "/p" (&strings (&["x"])) "/w" true \-> json!({"program": "/p", "args": ["x"], "cwd": "/w", "stopOnEntry": true})
+  assert_eq! \-> attach_args 7 \-> json!({"pid": 7})
+  assert_eq! \-> stack_args 1 3 \-> json!({"threadId": 1, "startFrame": 0, "levels": 3})
+  assert_eq! \-> thread_args 2 \-> json!({"threadId": 2})
+  assert_eq! \-> frame_args 4 \-> json!({"frameId": 4})
+  assert_eq! \-> vars_args 5 \-> json!({"variablesReference": 5})
+  assert_eq! \-> eval_args "a + 1" (Some 9) \-> json!({"expression": "a + 1", "frameId": 9, "context": "watch"})
+  assert_eq! \-> eval_args "a" None \-> json!({"expression": "a", "context": "watch"})
+  assert_eq! \-> disconnect_args () \-> json!({"terminateDebuggee": true})
+  assert_eq! \-> initialize_args ()["clientID"] \-> "vdap"
+
+test "answers read: frames, variables, scopes, events, failures"
+  frames = frames_of (&json!({"stackFrames": [{"id": 1, "name": "add", "line": 4, "source": {"path": "/w/src/main.rs"}}, {"id": 2, "name": "start"}]}))
+  assert_eq! \-> frames.len () \-> 2
+  assert_eq! \-> frames[0].file \-> "/w/src/main.rs"
+  assert_eq! \-> frames[1].file \-> ""
+  assert! \-> (frames_of (&json!({}))).is_empty ()
+  vars = vars_of (&json!({"variables": [{"name": "a", "value": "2", "type": "i64", "variablesReference": 0}]}))
+  assert_eq! \-> vars[0].kind \-> "i64"
+  assert! \-> (vars_of (&json!(null))).is_empty ()
+  assert_eq! \-> locals_of (&json!({"scopes": [{"name": "Globals", "variablesReference": 3}, {"name": "Locals", "variablesReference": 8}]})) \-> Some 8
+  assert_eq! \-> locals_of (&json!({"scopes": [{"name": "Args", "variablesReference": 3}]})) \-> Some 3
+  assert_eq! \-> locals_of (&json!({"scopes": []})) \-> None
+  stopped = json!({"event": "stopped", "body": {"reason": "breakpoint", "threadId": 1}})
+  assert_eq! \-> stop_of (&stopped) \-> Stop::Stopped ("breakpoint".to_string ()) 1 (String::new ())
+  assert_eq! \-> stop_of (&json!({"event": "exited", "body": {"exitCode": 3}})) \-> Stop::Exited 3
+  assert_eq! \-> stop_of (&json!({"event": "terminated"})) \-> Stop::Ended
+  assert_eq! \-> output_of (&json!({"event": "output", "body": {"category": "stdout", "output": "hi"}})) \-> Some ("hi".to_string ())
+  assert_eq! \-> output_of (&json!({"event": "output", "body": {"category": "console", "output": "x"}})) \-> None
+  assert_eq! \-> failure_of (&json!({"success": true})) \-> None
+  assert_eq! \-> failure_of (&json!({"success": false, "command": "launch", "message": "no"})) \-> Some ("launch: no".to_string ())
+  assert_eq! \-> failure_of (&json!({"success": false, "command": "launch", "body": {"error": {"format": "gone"}}})) \-> Some ("launch: gone".to_string ())
+  assert_eq! \-> failure_of (&json!({"success": false, "command": "next"})) \-> Some ("next failed".to_string ())
+
+test "rendering: clipped, relative, one line each"
+  assert_eq! \-> clip "a\nb" 10 \-> "a\\nb"
+  assert_eq! \-> clip "abcdef" 3 \-> "abc…"
+  assert_eq! \-> relative "/w/src/a.rs" "/w" \-> "src/a.rs"
+  assert_eq! \-> relative "/x/a.rs" "/w" \-> "/x/a.rs"
+  f0 = Frame {
+    id = 1,
+    name = "add".to_string (),
+    file = "/w/src/main.rs".to_string (),
+    line = 4,
+  }
+  f1 = Frame {
+    id = 2,
+    name = "start".to_string (),
+    file = String::new (),
+    line = 0,
+  }
+  a = Var {
+    name = "a".to_string (),
+    value = "2".to_string (),
+    kind = "i64".to_string (),
+    children = 0,
+  }
+  s = Var {
+    name = "s".to_string (),
+    value = "P".to_string (),
+    kind = String::new (),
+    children = 4,
+  }
+  frames = [f0, f1].to_vec ()
+  stop = Stop::Stopped ("breakpoint".to_string ()) 1 ("breakpoint 1.1".to_string ())
+  said = render_stop (&stop) (&frames) (&[a.clone (), s.clone ()]) "hi\n" "/w"
+  expected = "stopped (breakpoint 1.1) at src/main.rs:4 in add, thread 1\n#0 add at src/main.rs:4\n#1 (runtime)\nlocals:\n  a: i64 = 2\n  s = P {{…}}\noutput: hi"
+  assert_eq! \-> said \-> expected
+  odd = Stop::Stopped ("signal".to_string ()) 2 ("SIGSEGV".to_string ())
+  assert! \-> (render_stop (&odd) (&[]) (&[]) "" "/w").starts_with "stopped (signal: SIGSEGV), thread 2"
+  plain = Stop::Stopped ("step".to_string ()) 1 ("step".to_string ())
+  assert! \-> (render_stop (&plain) (&[]) (&[]) "" "/w").starts_with "stopped (step), thread 1\nlocals:\n(none)"
+  assert_eq! \-> render_stop (&Stop::Exited 0) (&[]) (&[]) "" "/w" \-> "exited with code 0"
+  assert_eq! \-> render_stop (&Stop::Ended) (&[]) (&[]) "bye" "/w" \-> "terminated\noutput: bye"
+  assert_eq! \-> render_vars (&[(0, a)]) \-> "a: i64 = 2"
+
+@cfg test
+at : &str -> &str -> Frame
+at name file = Frame {
+  id = 0,
+  name = name.to_string (),
+  file = file.to_string (),
+  line = 1,
+}
+
+test "paths shortened, runtime frames folded"
+  assert_eq! \-> short_path "/rustc/abc/library/core/src/ops/function.rs" \-> "rust:core/src/ops/function.rs"
+  assert_eq! \-> short_path "/nix/store/abc-glibc-2.42/lib/libc.so.6" \-> "glibc-2.42/lib/libc.so.6"
+  assert_eq! \-> short_path "/nix/store/x" \-> "/nix/store/x"
+  assert_eq! \-> short_path "src/a.rs" \-> "src/a.rs"
+  frames = [at "main" "/rustc/h/library/std/src/rt.rs", at "f" "/rustc/h/library/std/src/rt.rs", at "g" "/w/a.rs", at "h" "", at "i" "/nix/store/h-libc/x", at "j" "x`y"].to_vec ()
+  expected = "#0 main at rust:std/src/rt.rs:1\n#1 (runtime)\n#2 g at a.rs:1\n#3-#5 (runtime: 3 frames)"
+  assert_eq! \-> render_frames (&frames) "/w" \-> expected

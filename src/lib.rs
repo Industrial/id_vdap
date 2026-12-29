@@ -1,9 +1,9 @@
-//! id_vtemplate (binary `vtemplate`): the id_v* repository template's program.
+//! id_vdap (binary `vdap`): a debugger for agents, an MCP server over DAP.
 //!
 //! The source is Voltaic on id_effect:
-//! - `src/cli.vlt`: the command line (pure).
-//! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status.
-//! - `src/app.vlt`: the program over the capabilities, tested on in-memory ones.
+//! - `src/wire.vlt`, `src/dap.vlt`, `src/mcp.vlt`, `src/tools.vlt`, `src/cli.vlt`: pure decisions.
+//! - `src/ports.vlt`: the capabilities: printers, the exit status, the MCP wire, adapters.
+//! - `src/session.vlt`, `src/app.vlt`: the program over them, tested on in-memory ones (`src/fake.vlt`).
 //! - `src/live.vlt`: the real capabilities and the entry point.
 //!
 //! `build.rs` compiles them into `OUT_DIR`, and these `include!`s are the only Rust in the library.
@@ -31,4 +31,4 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli, ports, app, live);
+voltaic!(wire, dap, ports, tools, mcp, session, cli, app, live, fake);

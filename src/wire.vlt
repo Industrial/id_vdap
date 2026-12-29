@@ -1,0 +1,71 @@
+-- The Debug Adapter Protocol's framing, pure: a message is a `Content-Length`
+-- header, a blank line and that many bytes of JSON. `framed` writes one;
+-- `unframed` reads the first one off the front of a buffer, if it is whole.
+
+import serde_json::Value
+
+-- A header longer than this without its blank line is not a DAP header.
+pub const MAX_HEADER : usize = 1024
+
+-- What the front of a buffer holds.
+@derive Debug Clone PartialEq
+pub data Unframed
+  = Whole Value usize
+  | Partial
+  | Broken String
+
+-- One message, framed.
+pub framed : &Value -> Vec u8
+framed message =
+  body = message.to_string ()
+  mut out = "Content-Length: {body.len ()}\r\n\r\n".into_bytes ()
+  out.extend_from_slice (body.as_bytes ())
+  out
+
+-- Where the header's blank line ends, if it is there.
+header_end : &[u8] -> Option usize
+header_end bytes = ((bytes.windows 4).position (\w -> w == b"\r\n\r\n")).map (\at -> at + 4)
+
+-- The `Content-Length` of a header block.
+length_of : &str -> Option usize
+length_of header =
+  lines = header.split "\r\n"
+  found = lines.filter_map (\l -> (l.strip_prefix "Content-Length:").map (\n -> n.trim ()))
+  (found.last ()).and_then (\n -> n.parse ().ok ())
+
+-- The first message in `bytes` and how many bytes it took.
+pub unframed : &[u8] -> Unframed
+unframed bytes =
+  | header_end bytes is None =
+    | bytes.len () > MAX_HEADER = Unframed::Broken ("no DAP header in the first {MAX_HEADER} bytes".to_string ())
+    | _                         = Unframed::Partial
+  | header_end bytes is Some end =
+    header = String::from_utf8_lossy (&bytes[0..end])
+    | length_of (&header) is None     = Unframed::Broken ("a DAP header without Content-Length: {header.trim ()}".to_string ())
+    | length_of (&header) is Some len =
+      | bytes.len () < end + len = Unframed::Partial
+      | _                        =
+        parsed = serde_json::from_slice (&bytes[end..end + len]) : Result Value serde_json::Error
+        | parsed is Ok v  = Unframed::Whole v (end + len)
+        | parsed is Err e = Unframed::Broken "a DAP message that is not JSON: {e}"
+
+test "a message framed and read back, with what follows left over"
+  v   = serde_json::json!({"seq": 1, "type": "request", "command": "initialize"})
+  mut bytes = framed (&v)
+  n   = bytes.len ()
+  bytes.extend_from_slice (b"Content-Length: 2")
+  assert_eq! \-> unframed (&bytes) \-> Unframed::Whole v n
+  assert_eq! \-> unframed (&bytes[n..bytes.len ()]) \-> Unframed::Partial
+
+test "a message cut short is partial"
+  bytes = framed (&serde_json::json!({"a": 1}))
+  assert_eq! \-> unframed (&bytes[0..bytes.len () - 1]) \-> Unframed::Partial
+  assert_eq! \-> unframed (&bytes[0..5]) \-> Unframed::Partial
+
+test "a broken header or body is said so"
+  no_len = unframed (b"X-Other: 1\r\n\r\n{}")
+  assert! \-> matches!(no_len, Unframed::Broken(_))
+  not_json = unframed (b"Content-Length: 3\r\n\r\nabc")
+  assert! \-> matches!(not_json, Unframed::Broken(_))
+  long = [b'x'; 2000].to_vec ()
+  assert! \-> matches!(unframed(&long), Unframed::Broken(_))

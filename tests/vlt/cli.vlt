@@ -1,10 +1,18 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself: its command line, and real debug sessions over MCP on
+-- the fixtures in tests/fixtures, through lldb-dap and through `voltaic dap`.
+-- A session test says so and passes when its adapter is not installed (the
+-- Nix sandbox has neither); the devenv has lldb.
 
-import std::process::{Command, Output}
+import std::io::Write
+import std::process::{Command, Output, Stdio}
 
-const BIN : &str = env! \-> "CARGO_BIN_EXE_vtemplate"
+import serde_json::{Value, json}
+
+const BIN : &str = env! \-> "CARGO_BIN_EXE_vdap"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
+
+const FIXTURES : &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")
 
 run : &[&str] -> Output
 run args =
@@ -18,21 +26,144 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
+fixture : &str -> std::path::PathBuf
+fixture name = (std::path::Path::new FIXTURES).join name
 
-test "--version says the crate's version"
+on_path : &str -> bool
+on_path name =
+  | std::env::var_os "PATH" is Some path = (std::env::split_paths (&path)).any (\d -> (d.join name).is_file ())
+  | _                                    = false
+
+-- A scratch directory of this test's own.
+scratch : &str -> std::path::PathBuf
+scratch tag =
+  dir = (std::env::temp_dir ()).join "vdap-test-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all (&dir)).ok ()
+  (std::fs::create_dir_all (&dir)).expect "a scratch dir"
+  dir
+
+-- `rustc -g SOURCE -o OUT`.
+compiled : &std::path::Path -> &std::path::Path -> ()
+compiled source binary =
+  mut c = Command::new "rustc"
+  c.args ([std::ffi::OsStr::new "-g", std::ffi::OsStr::new "-o", binary.as_os_str (), source.as_os_str ()])
+  status = (c.status ()).expect "rustc runs"
+  assert! \-> status.success () \-> "rustc {source:?}"
+  ()
+
+call : i64 -> &str -> Value -> String
+call id name args = (json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})).to_string ()
+
+-- The server fed these lines; the text of each answer, in order.
+served : &[String] -> Vec String
+served lines =
+  mut c = Command::new BIN
+  c.arg "mcp"
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  mut child = (c.spawn ()).expect "vdap starts"
+  mut input = (child.stdin.take ()).expect "its stdin"
+  (input.write_all ("{lines.join "\n"}\n".as_bytes ())).expect "the lines are written"
+  drop input
+  done = (child.wait_with_output ()).expect "vdap ends"
+  text = String::from_utf8_lossy (&done.stdout)
+  (text.lines ().map answer_text).collect ()
+
+answer_text : &str -> String
+answer_text line =
+  v = (serde_json::from_str line).unwrap_or Value::Null : Value
+  ((v["result"]["content"][0]["text"].as_str ()).unwrap_or "").to_string ()
+
+-- No debuggee of a test outlives it.
+left_behind : &str -> bool
+left_behind binary =
+  mut c = Command::new "pgrep"
+  c.args (["-f", binary])
+  (c.output ()).is_ok_and (\o -> o.status.success ())
+
+test "the server, help, and --version"
+  help = run (&["--help"])
+  assert_eq! \-> help.status.code () \-> Some 0
+  assert! \-> (out (&help)).starts_with "usage: vdap" \-> "{out (&help)}"
   v = run (&["--version"])
-  assert_eq! \-> v.status.code () \-> Some 0
-  assert_eq! \-> out (&v) \-> format! \-> "vtemplate {VERSION}\n"
+  assert_eq! \-> out (&v) \-> format! \-> "vdap {VERSION}\n"
 
 test "a bad command line exits 2 with the usage on stderr"
   bad = run (&["--loud"])
   assert_eq! \-> bad.status.code () \-> Some 2
   assert_eq! \-> out (&bad) \-> ""
-  assert! \-> (err (&bad)).contains "usage: vtemplate" \-> "{err (&bad)}"
+  assert! \-> (err (&bad)).contains "usage: vdap" \-> "{err (&bad)}"
+
+test "lldb-dap: break, step, read a local, eval, on a Rust fixture"
+  | !on_path "lldb-dap" =
+    eprintln! \-> "skipped: no lldb-dap on PATH"
+    return
+  dir = scratch "rust"
+  binary = dir.join "sum"
+  compiled (&fixture "sum.rs") (&binary)
+  program = binary.to_string_lossy ().into_owned ()
+  lines = [
+    call 1 "launch" (json!({"program": program, "cwd": FIXTURES, "breaks": ["sum.rs:9"]})),
+    call 2 "eval" (json!({"expr": "a + b"})),
+    call 3 "step" (json!({"how": "over"})),
+    call 4 "step" (json!({"how": "out"})),
+    call 5 "vars" (json!({"depth": 2})),
+    call 6 "continue" (json!({})),
+    call 7 "stop" (json!({}))
+  ].to_vec ()
+  t = served (&lines)
+  assert! \-> t[0].contains "stopped (breakpoint 1.1) at sum.rs:9 in sum::add" \-> "{t[0]}"
+  assert! \-> t[0].contains "#1 sum::main at sum.rs:15" \-> "{t[0]}"
+  assert! \-> t[0].contains "  a: long = 2\n  b: long = 3" || t[0].contains "  a: i64 = 2\n  b: i64 = 3" \-> "{t[0]}"
+  assert! \-> t[1].starts_with "5" \-> "{t[1]}"
+  assert! \-> t[2].contains "at sum.rs:11 in sum::add" \-> "{t[2]}"
+  assert! \-> t[3].contains "at sum.rs:15 in sum::main" \-> "{t[3]}"
+  assert! \-> t[4].contains "p: sum::Point" && t[4].contains "  x: " \-> "{t[4]}"
+  assert! \-> t[5].starts_with "exited with code 0\noutput: sum 5" \-> "{t[5]}"
+  assert_eq! \-> t[6] \-> "session s1 stopped"
+  assert! \-> !(left_behind (&program))
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "a debuggee left running is killed when the wire closes"
+  | !on_path "lldb-dap" =
+    eprintln! \-> "skipped: no lldb-dap on PATH"
+    return
+  dir = scratch "close"
+  binary = dir.join "sum"
+  compiled (&fixture "sum.rs") (&binary)
+  program = binary.to_string_lossy ().into_owned ()
+  t = served (&[call 1 "launch" (json!({"program": program, "cwd": FIXTURES}))])
+  assert! \-> t[0].starts_with "session s1 (lldb-dap" \-> "{t[0]}"
+  assert! \-> t[0].contains "stopped" \-> "{t[0]}"
+  assert! \-> !(left_behind (&program))
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "voltaic dap: breakpoints and frames on .vlt lines"
+  | !on_path "voltaic" || !on_path "lldb-dap" =
+    eprintln! \-> "skipped: no voltaic or lldb-dap on PATH"
+    return
+  dir = scratch "vlt"
+  (std::fs::copy (fixture "sum.vlt") (dir.join "sum.vlt")).expect "the fixture is copied"
+  mut gen = Command::new "voltaic"
+  gen.args (["build", "sum.vlt"])
+  gen.current_dir (&dir)
+  assert! \-> (gen.status ()).is_ok_and (\s -> s.success ())
+  binary = dir.join "sum"
+  compiled (&dir.join "sum.vrs") (&binary)
+  program = binary.to_string_lossy ().into_owned ()
+  cwd = dir.to_string_lossy ().into_owned ()
+  lines = [
+    call 1 "launch" (json!({"program": program, "cwd": cwd, "breaks": ["sum.vlt:5"]})),
+    call 2 "eval" (json!({"expr": "a * b"})),
+    call 3 "step" (json!({"how": "over"})),
+    call 4 "stop" (json!({}))
+  ].to_vec ()
+  t = served (&lines)
+  assert! \-> t[0].starts_with "session s1 (voltaic dap" \-> "{t[0]}"
+  assert! \-> t[0].contains "at sum.vlt:5 in sum::add" \-> "{t[0]}"
+  assert! \-> t[0].contains "#1 sum::main at sum.vlt:12" \-> "{t[0]}"
+  assert! \-> t[1].starts_with "6" \-> "{t[1]}"
+  assert! \-> t[2].contains "at sum.vlt:6" \-> "{t[2]}"
+  assert_eq! \-> t[3] \-> "session s1 stopped"
+  assert! \-> !(left_behind (&program))
+  (std::fs::remove_dir_all (&dir)).ok ()

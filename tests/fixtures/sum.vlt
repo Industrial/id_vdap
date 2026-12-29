@@ -1,0 +1,13 @@
+-- A fixture for vdap's integration test through `voltaic dap`.
+
+add : i64 -> i64 -> i64
+add a b =
+  total = a + b
+  total
+
+main : ()
+main =
+  x = 2
+  y = 3
+  sum = add x y
+  println! \-> "sum {sum}"
